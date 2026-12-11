@@ -177,11 +177,10 @@ private:
   friend class Iterator;
   friend class Value;
 
-  // Internal implementation of set operations (C-style logic)
-  // Returns the offset of the value data in the buffer
-  size_t set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
-                  size_t val_len, const void *val_ptr, Type type,
-                  bool is_append = false, size_t payload_alignment = 1);
+  // Internal implementation of set operations (6-register ABI: this, ofs, hk,
+  // val_len, val_ptr, type_flags)
+  size_t set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
+                  const void *val_ptr, uint32_t type_flags);
 
   // Splits a full child node
   void split_child(size_t parent_ofs, int index, size_t child_ofs);

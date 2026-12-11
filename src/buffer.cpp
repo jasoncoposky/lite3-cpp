@@ -217,11 +217,23 @@ static inline size_t align_pad_pow2(size_t ofs, size_t alignment) noexcept {
   return (alignment - (ofs & mask)) & mask;
 }
 
-// Internal iterative set implementation
-size_t Buffer::set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
-                        size_t val_len, const void *val_ptr, Type type,
-                        bool is_append, size_t payload_alignment) {
+static inline constexpr uint32_t
+pack_set_flags(Type type, bool is_append = false,
+               size_t payload_alignment = 1) noexcept {
+  return static_cast<uint32_t>(static_cast<uint8_t>(type)) |
+         (is_append ? (1u << 8) : 0u) |
+         (static_cast<uint32_t>(payload_alignment) << 16);
+}
+
+// Internal iterative set implementation (6 registers, zero stack-arg spills)
+size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
+                        const void *val_ptr, uint32_t type_flags) {
   ScopedMetric sm("set");
+  std::string_view key = hk.key;
+  const uint32_t key_hash = hk.hash;
+  const Type type = static_cast<Type>(type_flags & 0xFFu);
+  const bool is_append = (type_flags & (1u << 8)) != 0;
+  const size_t payload_alignment = static_cast<size_t>(type_flags >> 16);
   if (payload_alignment == 0 || payload_alignment > 16 ||
       (payload_alignment & (payload_alignment - 1)) != 0) [[unlikely]] {
     throw exception("Invalid alignment");
@@ -742,6 +754,9 @@ struct LookupResult {
 };
 
 template <bool IsArrayOp>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
 static inline LookupResult
 lookup_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
                   std::string_view key, uint32_t hash) noexcept {
@@ -876,27 +891,27 @@ const std::byte *Buffer::get_impl(size_t ofs, std::string_view key,
 }
 
 void Buffer::set_null(size_t ofs, const HashedKey& key) {
-  set_impl(ofs, key.key, key.hash, 0, nullptr, Type::Null);
+  set_impl(ofs, key, 0, nullptr, pack_set_flags(Type::Null));
 }
 void Buffer::set_i64(size_t ofs, const HashedKey& key, int64_t value) {
-  set_impl(ofs, key.key, key.hash, sizeof(value), &value, Type::Int64);
+  set_impl(ofs, key, sizeof(value), &value, pack_set_flags(Type::Int64));
 }
 void Buffer::set_f64(size_t ofs, const HashedKey& key, double value) {
-  set_impl(ofs, key.key, key.hash, sizeof(value), &value, Type::Float64);
+  set_impl(ofs, key, sizeof(value), &value, pack_set_flags(Type::Float64));
 }
 void Buffer::set_str(size_t ofs, const HashedKey& key, std::string_view value) {
-  set_impl(ofs, key.key, key.hash, value.size(), value.data(), Type::String);
+  set_impl(ofs, key, value.size(), value.data(), pack_set_flags(Type::String));
 }
 void Buffer::set_bool(size_t ofs, const HashedKey& key, bool value) {
-  set_impl(ofs, key.key, key.hash, sizeof(value), &value, Type::Bool);
+  set_impl(ofs, key, sizeof(value), &value, pack_set_flags(Type::Bool));
 }
 void Buffer::set_bytes(size_t ofs, const HashedKey& key,
                        std::span<const std::byte> value) {
-  set_impl(ofs, key.key, key.hash, value.size(), value.data(), Type::Bytes);
+  set_impl(ofs, key, value.size(), value.data(), pack_set_flags(Type::Bytes));
 }
 std::span<std::byte> Buffer::set_bytes_uninitialized(size_t ofs, const HashedKey& key,
                                                      size_t len) {
-  size_t vo = set_impl(ofs, key.key, key.hash, len, nullptr, Type::Bytes);
+  size_t vo = set_impl(ofs, key, len, nullptr, pack_set_flags(Type::Bytes));
   return {reinterpret_cast<std::byte *>(m_data.data() + vo + 1 +
                                         sizeof(uint32_t)),
           len};
@@ -906,8 +921,8 @@ std::span<std::byte> Buffer::set_bytes_aligned_uninitialized(
   if (alignment == 0 || alignment > 16 || (alignment & (alignment - 1)) != 0) {
     throw exception("Invalid alignment");
   }
-  size_t vo = set_impl(ofs, key.key, key.hash, len, nullptr, Type::Bytes, false,
-                       alignment);
+  size_t vo = set_impl(ofs, key, len, nullptr,
+                       pack_set_flags(Type::Bytes, false, alignment));
   return {reinterpret_cast<std::byte *>(m_data.data() + vo + 1 +
                                         sizeof(uint32_t)),
           len};
@@ -972,7 +987,7 @@ std::string_view Buffer::get_str(size_t ofs, const HashedKey& key) const {
 }
 
 size_t Buffer::set_obj(size_t ofs, const HashedKey& key) {
-  size_t o = set_impl(ofs, key.key, key.hash, 0, nullptr, Type::Object);
+  size_t o = set_impl(ofs, key, 0, nullptr, pack_set_flags(Type::Object));
   size_t pos = o + 1;
   ensure_capacity(config::node_size); // Ensure space for initialization
   std::memset(m_data.data() + pos, 0, config::node_size);
@@ -982,7 +997,7 @@ size_t Buffer::set_obj(size_t ofs, const HashedKey& key) {
   return pos; // Return Offset of the Node
 }
 size_t Buffer::set_arr(size_t ofs, const HashedKey& key) {
-  size_t o = set_impl(ofs, key.key, key.hash, 0, nullptr, Type::Array);
+  size_t o = set_impl(ofs, key, 0, nullptr, pack_set_flags(Type::Array));
   size_t pos = o + 1;
   ensure_capacity(config::node_size);
   std::memset(m_data.data() + pos, 0, config::node_size);
@@ -1542,8 +1557,8 @@ size_t Buffer::arr_append_obj(size_t ofs) {
     throw exception("Not an array");
   }
   size_t idx = arr_view.size();
-  size_t o = set_impl(ofs, {}, static_cast<uint32_t>(idx), 0, nullptr,
-                      Type::Object, true);
+  const HashedKey idx_hk({}, static_cast<uint32_t>(idx));
+  size_t o = set_impl(ofs, idx_hk, 0, nullptr, pack_set_flags(Type::Object, true));
   size_t pos = o + 1;
 
   ensure_capacity(config::node_size);
@@ -1568,8 +1583,8 @@ size_t Buffer::arr_append_arr(size_t ofs) {
     throw exception("Not an array");
   }
   size_t idx = arr_view.size();
-  size_t o = set_impl(ofs, {}, static_cast<uint32_t>(idx), 0, nullptr,
-                      Type::Array, true);
+  const HashedKey idx_hk({}, static_cast<uint32_t>(idx));
+  size_t o = set_impl(ofs, idx_hk, 0, nullptr, pack_set_flags(Type::Array, true));
   size_t pos = o + 1;
 
   ensure_capacity(config::node_size);
