@@ -3,9 +3,9 @@
 A C++ port of the [lite3.io](https://lite3.io/) zero copy serialization library.
 
 ## Features
-*   **Modern C++ API**: Intuitive `Document`, `Value`, `Object`, `Array` proxies (`doc["key"] = 42`).
-*   **Zero-Copy**: Operates directly on mutation-friendly B-Tree buffers, with a 16-byte trivially-copyable/destructible `BufferView` for zero-overhead read-only hot paths.
-*   **Zero-Parse**: Read/Modify/Write without deserializing the entire document.
+*   **Modern C++ API**: Intuitive `Document`, `Value`, `Object`, `Array` proxies (`doc["key"] = 42`), plus compile-time key hashing (`"key"_hk`).
+*   **Zero-Copy**: Operates directly on mutation-friendly B-Tree buffers, with a 16-byte trivially-copyable/destructible `BufferView` (including `noexcept` `ViewIterator`) for zero-overhead read-only hot paths.
+*   **Zero-Parse & In-Place Mutation**: Read/Modify/Write, tombstone `erase()` + `compact()`, aligned binary slabs (`set_bytes_aligned_uninitialized` / `try_get_bytes_mut`), and scratch-reusing `from_json_into()` without deserializing the entire document.
 
 ## Configuration & Performance
 
@@ -28,24 +28,25 @@ cmake -DLITE3CPP_DISABLE_OBSERVABILITY=OFF ..
 
 | Workload | `lite3-cpp` *(prehash/`_hk`)* | `lite3 (C)` *(prehash)* | `FlexBuffers` | `VelocyPack` | `simdjson` | `yyjson` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Cold wrap + 1 lookup (64 keys)** | 28.83 ns *(**19.39 ns**)* | 38.28 ns *(29.13 ns)* | 46.27 ns | 95.84 ns | 729.30 ns *(OD)* | 1,457.60 ns |
-| **Hot i64 lookup (64 keys)** | 33.90 ns *(**23.80 ns**)* | 38.67 ns *(30.95 ns)* | 39.51 ns | 103.42 ns | 159.29 ns *(DOM)* | 97.97 ns |
-| **Hot i64 lookup (1,000 keys)** | 87.18 ns *(65.89 ns)* | 80.24 ns *(**45.35 ns**)* | 133.53 ns | 274.17 ns | 2,395.92 ns *(DOM)* | 2,081.75 ns |
-| **Hot string lookup (64 keys)** | 39.15 ns *(**28.56 ns**)* | 42.22 ns *(31.81 ns)* | 48.20 ns | 105.73 ns | 168.87 ns *(DOM)* | 131.01 ns |
-| **Miss lookup (64 keys)** | 37.81 ns *(**17.97 ns**)* | 41.26 ns *(24.39 ns)* | 38.20 ns | 157.43 ns | — | 139.42 ns |
-| **Read-Modify-Write (64 keys -> wire)** | 40.76 ns *(**33.40 ns**)* | 44.13 ns *(35.15 ns)* | 16,213.59 ns | 5,633.63 ns | — | 3,098.54 ns |
-| **Build 64-key obj -> wire** | 3,789.55 ns | 3,452.61 ns | 15,265.52 ns | 6,464.07 ns | — | **2,077.68 ns** |
-| **JSON Encode (64 keys -> text)** | 2,790.60 ns | 3,849.39 ns | 13,745.36 ns | 11,209.45 ns | — | **856.89 ns** |
-| **JSON Decode (64 keys -> bin/DOM)** | 6,001.86 ns | 5,302.65 ns | — | 7,771.55 ns | **1,204.57 ns** | 1,305.35 ns |
-| **Array build (1,000 int64s)** | 30,994.84 ns | 36,150.67 ns | 13,286.79 ns | 21,512.02 ns | — | **10,016.49 ns** |
-| **Array random access (1,000 int64s)** | 58.27 ns | 55.89 ns | **2.48 ns** | 22.39 ns | — | 2.94 ns |
-| **Array iteration (1,000 int64s)** | 12,517.67 ns | 13,773.00 ns | 1,499.67 ns | 7,068.37 ns | — | **1,200.64 ns** |
-| **Object iteration (64 keys)** | 1,239.11 ns | 1,729.58 ns | 339.55 ns | 1,748.67 ns | — | **140.09 ns** |
-| **64 KiB Blob write (`uninit+copy`)** | **2,615.93 ns** | 3,046.81 ns | 3,288.86 ns | 4,276.23 ns | — | — |
-| **64 KiB Blob zero-copy read** | **21.76 ns** | 29.47 ns | 24.91 ns | 29.77 ns | — | — |
+| **Cold wrap + 1 lookup (64 keys)** | 28.06 ns *(**18.18 ns**)* | 35.83 ns *(26.32 ns)* | 42.28 ns | 88.73 ns | 704.82 ns *(OD)* | 1,380.02 ns |
+| **Hot i64 lookup (64 keys)** | 28.22 ns *(**19.09 ns**)* | 36.46 ns *(28.36 ns)* | 35.59 ns | 97.68 ns | 141.74 ns *(DOM)* | 110.14 ns |
+| **Hot i64 lookup (1,000 keys)** | 73.86 ns *(**34.00 ns**)* | 75.94 ns *(39.87 ns)* | 123.74 ns | 254.28 ns | 2,270.18 ns *(DOM)* | 1,470.91 ns |
+| **Hot string lookup (64 keys)** | 29.35 ns *(**18.33 ns**)* | 34.48 ns *(26.27 ns)* | 38.90 ns | 83.09 ns | 138.06 ns *(DOM)* | 120.19 ns |
+| **Miss lookup (64 keys)** | 28.25 ns *(**14.50 ns**)* | 34.08 ns *(19.39 ns)* | 30.07 ns | 125.49 ns | — | 46.04 ns |
+| **Read-Modify-Write (64 keys -> wire)** | 38.79 ns *(**32.48 ns**)* | 41.09 ns *(**31.45 ns**)* | 14,480.31 ns | 5,357.96 ns | — | 2,874.43 ns |
+| **4-hop nested lookup** | **65.61 ns** | 99.52 ns | 120.00 ns | 199.76 ns | 222.11 ns *(OD)* | **15.47 ns** *(DOM)* |
+| **Build 64-key obj -> wire** | 3,662.59 ns | 3,121.99 ns | 13,730.54 ns | 5,480.09 ns | — | **1,876.09 ns** |
+| **JSON Encode (64 keys -> text)** | 2,790.37 ns | 3,779.10 ns | 13,387.75 ns | 9,387.04 ns | — | **774.67 ns** |
+| **JSON Decode (64 keys -> bin/DOM)** | 4,971.11 ns | 4,730.78 ns | — | 6,529.87 ns | **1,123.45 ns** | 1,189.13 ns |
+| **Array build (1,000 int64s)** | 27,667.13 ns | 32,503.04 ns | 10,961.24 ns | 20,102.00 ns | — | **9,215.53 ns** |
+| **Array random access (1,000 int64s)** | 48.89 ns | 53.52 ns | **2.38 ns** | 22.06 ns | — | 2.94 ns |
+| **Array iteration (1,000 int64s)** | 6,479.28 ns *(ViewIter)* | 12,828.08 ns | 1,289.09 ns | 5,709.56 ns | — | **969.63 ns** |
+| **Object iteration (64 keys)** | 601.94 ns *(ViewIter)* | 1,425.06 ns | 272.90 ns | 1,496.91 ns | — | **113.91 ns** |
+| **64 KiB Blob write (`uninit+copy`)** | **2,381.35 ns** | 2,725.02 ns | 2,827.97 ns | 3,079.21 ns | — | — |
+| **64 KiB Blob zero-copy read** | **15.60 ns** | 23.54 ns | 20.18 ns | 21.66 ns | — | — |
 | **Wire size (64-key / 1,000-key obj)** | 3,723 B / 62,784 B | 3,723 B / 62,784 B | 1,725 B / 28,348 B | **1,589 B / 26,339 B** | — | 1,680 B / 28,507 B |
 
-> **Notes:** Lite³ trades ~2.1–2.3x larger wire size and `O(log N)` B-tree array access for in-place mutability—yielding **138x–398x faster read-modify-write** than immutable binary formats (`VelocyPack`, `FlexBuffers`) and **25x–50x faster cold single-key extraction** than `simdjson` On-Demand and `yyjson`.
+> **Notes:** Lite³ trades ~2.1–2.3x larger wire size and `O(log N)` B-tree array access for in-place mutability—yielding **165x–446x faster read-modify-write** than immutable binary formats (`VelocyPack`, `FlexBuffers`) and **39x–76x faster cold single-key extraction** than `simdjson` On-Demand and `yyjson`. For contiguous `O(1)` POD arrays on top of Lite³, see the companion `lite3-stl` (`l3std::vector_view`) library.
 
 **To reproduce the comparison benchmark:**
 ```bash
