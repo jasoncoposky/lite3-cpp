@@ -735,28 +735,30 @@ size_t Buffer::set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
   }
 }
 
+struct LookupResult {
+  const std::byte *ptr = nullptr;
+  Type type = Type::Invalid;
+  bool max_height = false;
+};
+
 template <bool IsArrayOp>
-static inline const std::byte *
-get_impl_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
-                    std::string_view key, uint32_t hash, Type &type,
-                    bool *max_height_exceeded) noexcept {
+static inline LookupResult
+lookup_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
+                  std::string_view key, uint32_t hash) noexcept {
   ScopedMetric sm("get");
   constexpr Type expected_type = IsArrayOp ? Type::Array : Type::Object;
   if (base == nullptr || data_sz < sizeof(PackedNodeLayout)) [[unlikely]] {
-    type = Type::Invalid;
-    return nullptr;
+    return {};
   }
   const size_t max_node_ofs = data_sz - sizeof(PackedNodeLayout);
   if (ofs > max_node_ofs) [[unlikely]] {
-    type = Type::Invalid;
-    return nullptr;
+    return {};
   }
   {
     const auto *entry_node =
         reinterpret_cast<const PackedNodeLayout *>(base + ofs);
     if (NodeView(entry_node).type() != expected_type) [[unlikely]] {
-      type = Type::Invalid;
-      return nullptr;
+      return {};
     }
   }
   size_t node_ofs = ofs;
@@ -779,8 +781,7 @@ get_impl_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
         uint32_t klen0 = 0;
         size_t tb0 = 0;
         if (!decode_key_tag(base, data_sz, vo0, klen0, tb0)) [[unlikely]] {
-          type = Type::Invalid;
-          return nullptr;
+          return {};
         }
         if (static_cast<size_t>(klen0 - 1) == key.size() &&
             (key.empty() ||
@@ -794,8 +795,7 @@ get_impl_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
             int kcmp = compare_key_only(base, data_sz, node, i, key,
                                         matched_val_ofs, &corrupt_tag);
             if (corrupt_tag) [[unlikely]] {
-              type = Type::Invalid;
-              return nullptr;
+              return {};
             }
             if (kcmp < 0) {
               ++i;
@@ -809,16 +809,14 @@ get_impl_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
 
       if (found) [[likely]] {
         if (matched_val_ofs >= data_sz) [[unlikely]] {
-          type = Type::Invalid;
-          return nullptr;
+          return {};
         }
         const uint8_t raw_type = base[matched_val_ofs];
         if (raw_type >= static_cast<uint8_t>(Type::Invalid)) [[unlikely]] {
-          type = Type::Invalid;
-          return nullptr;
+          return {};
         }
-        type = static_cast<Type>(raw_type);
-        return reinterpret_cast<const std::byte *>(base + matched_val_ofs + 1);
+        return {reinterpret_cast<const std::byte *>(base + matched_val_ofs + 1),
+                static_cast<Type>(raw_type), false};
       }
     }
 
@@ -826,24 +824,31 @@ get_impl_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
       const uint32_t next_ofs = packed->child_ofs[i];
       if (next_ofs != 0) [[likely]] {
         if (next_ofs > max_node_ofs) [[unlikely]] {
-          type = Type::Invalid;
-          return nullptr;
+          return {};
         }
         if (++depth > config::tree_height_max) [[unlikely]] {
-          if (max_height_exceeded != nullptr) {
-            *max_height_exceeded = true;
-          }
-          type = Type::Invalid;
-          return nullptr;
+          return {nullptr, Type::Invalid, true};
         }
         node_ofs = next_ofs;
         continue;
       }
     }
 
-    type = Type::Invalid;
-    return nullptr;
+    return {};
   }
+}
+
+template <bool IsArrayOp>
+static inline const std::byte *
+get_impl_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
+                    std::string_view key, uint32_t hash, Type &type,
+                    bool *max_height_exceeded) noexcept {
+  const LookupResult r = lookup_noexcept_t<IsArrayOp>(base, data_sz, ofs, key, hash);
+  type = r.type;
+  if (r.max_height && max_height_exceeded != nullptr) [[unlikely]] {
+    *max_height_exceeded = true;
+  }
+  return r.ptr;
 }
 
 const std::byte *
@@ -1835,113 +1840,127 @@ std::optional<size_t> decode_node_ofs_noexcept(const uint8_t *base,
 
 std::optional<bool> Buffer::try_get_bool(size_t ofs,
                                          const HashedKey& key) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = get_impl_noexcept(ofs, key.key, key.hash, t);
-  return decode_bool_noexcept(data(), bound_size(), p, t);
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  const LookupResult r = lookup_noexcept_t<false>(base, bound, ofs, key.key, key.hash);
+  return decode_bool_noexcept(base, bound, r.ptr, r.type);
 }
 std::optional<int64_t> Buffer::try_get_i64(size_t ofs,
                                            const HashedKey& key) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = get_impl_noexcept(ofs, key.key, key.hash, t);
-  return decode_i64_noexcept(data(), bound_size(), p, t);
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  const LookupResult r = lookup_noexcept_t<false>(base, bound, ofs, key.key, key.hash);
+  return decode_i64_noexcept(base, bound, r.ptr, r.type);
 }
 std::optional<double> Buffer::try_get_f64(size_t ofs,
                                           const HashedKey& key) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = get_impl_noexcept(ofs, key.key, key.hash, t);
-  return decode_f64_noexcept(data(), bound_size(), p, t);
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  const LookupResult r = lookup_noexcept_t<false>(base, bound, ofs, key.key, key.hash);
+  return decode_f64_noexcept(base, bound, r.ptr, r.type);
 }
 std::optional<std::string_view>
 Buffer::try_get_str(size_t ofs, const HashedKey& key) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = get_impl_noexcept(ofs, key.key, key.hash, t);
-  return decode_str_noexcept(data(), bound_size(), p, t);
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  const LookupResult r = lookup_noexcept_t<false>(base, bound, ofs, key.key, key.hash);
+  return decode_str_noexcept(base, bound, r.ptr, r.type);
 }
 std::optional<std::span<const std::byte>>
 Buffer::try_get_bytes(size_t ofs, const HashedKey& key) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = get_impl_noexcept(ofs, key.key, key.hash, t);
-  return decode_bytes_noexcept(data(), bound_size(), p, t);
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  const LookupResult r = lookup_noexcept_t<false>(base, bound, ofs, key.key, key.hash);
+  return decode_bytes_noexcept(base, bound, r.ptr, r.type);
 }
 std::span<std::byte> Buffer::try_get_bytes_mut(size_t ofs,
                                                const HashedKey& key) {
-  Type t = Type::Invalid;
-  const std::byte *p = get_impl_noexcept(ofs, key.key, key.hash, t);
-  if (p == nullptr || t != Type::Bytes) {
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  const LookupResult r = lookup_noexcept_t<false>(base, bound, ofs, key.key, key.hash);
+  if (r.ptr == nullptr || r.type != Type::Bytes) {
     return {};
   }
-  const uint8_t *base = data();
   const size_t rem =
-      bound_size() -
-      static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - base);
+      bound -
+      static_cast<size_t>(reinterpret_cast<const uint8_t *>(r.ptr) - base);
   if (rem < sizeof(uint32_t)) {
     return {};
   }
   uint32_t sz = 0;
-  std::memcpy(&sz, p, sizeof(uint32_t));
+  std::memcpy(&sz, r.ptr, sizeof(uint32_t));
   if (sz > rem - sizeof(uint32_t)) {
     return {};
   }
   const size_t payload_ofs =
-      static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - base) +
+      static_cast<size_t>(reinterpret_cast<const uint8_t *>(r.ptr) - base) +
       sizeof(uint32_t);
   materialize_if_view();
   return {reinterpret_cast<std::byte *>(m_data.data() + payload_ofs), sz};
 }
 std::optional<size_t> Buffer::try_get_obj(size_t ofs,
                                           const HashedKey& key) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = get_impl_noexcept(ofs, key.key, key.hash, t);
-  return decode_node_ofs_noexcept(data(), bound_size(), p, t, Type::Object);
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  const LookupResult r = lookup_noexcept_t<false>(base, bound, ofs, key.key, key.hash);
+  return decode_node_ofs_noexcept(base, bound, r.ptr, r.type, Type::Object);
 }
 std::optional<size_t> Buffer::try_get_arr(size_t ofs,
                                           const HashedKey& key) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = get_impl_noexcept(ofs, key.key, key.hash, t);
-  return decode_node_ofs_noexcept(data(), bound_size(), p, t, Type::Array);
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  const LookupResult r = lookup_noexcept_t<false>(base, bound, ofs, key.key, key.hash);
+  return decode_node_ofs_noexcept(base, bound, r.ptr, r.type, Type::Array);
 }
 
 std::optional<bool> Buffer::arr_try_get_bool(size_t ofs,
                                              uint32_t index) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = arr_get_impl_noexcept(ofs, index, t);
-  return decode_bool_noexcept(data(), bound_size(), p, t);
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  const LookupResult r = lookup_noexcept_t<true>(base, bound, ofs, {}, index);
+  return decode_bool_noexcept(base, bound, r.ptr, r.type);
 }
 std::optional<int64_t> Buffer::arr_try_get_i64(size_t ofs,
                                                uint32_t index) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = arr_get_impl_noexcept(ofs, index, t);
-  return decode_i64_noexcept(data(), bound_size(), p, t);
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  const LookupResult r = lookup_noexcept_t<true>(base, bound, ofs, {}, index);
+  return decode_i64_noexcept(base, bound, r.ptr, r.type);
 }
 std::optional<double> Buffer::arr_try_get_f64(size_t ofs,
                                               uint32_t index) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = arr_get_impl_noexcept(ofs, index, t);
-  return decode_f64_noexcept(data(), bound_size(), p, t);
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  const LookupResult r = lookup_noexcept_t<true>(base, bound, ofs, {}, index);
+  return decode_f64_noexcept(base, bound, r.ptr, r.type);
 }
 std::optional<std::string_view>
 Buffer::arr_try_get_str(size_t ofs, uint32_t index) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = arr_get_impl_noexcept(ofs, index, t);
-  return decode_str_noexcept(data(), bound_size(), p, t);
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  const LookupResult r = lookup_noexcept_t<true>(base, bound, ofs, {}, index);
+  return decode_str_noexcept(base, bound, r.ptr, r.type);
 }
 std::optional<std::span<const std::byte>>
 Buffer::arr_try_get_bytes(size_t ofs, uint32_t index) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = arr_get_impl_noexcept(ofs, index, t);
-  return decode_bytes_noexcept(data(), bound_size(), p, t);
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  const LookupResult r = lookup_noexcept_t<true>(base, bound, ofs, {}, index);
+  return decode_bytes_noexcept(base, bound, r.ptr, r.type);
 }
 std::optional<size_t> Buffer::arr_try_get_obj(size_t ofs,
                                               uint32_t index) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = arr_get_impl_noexcept(ofs, index, t);
-  return decode_node_ofs_noexcept(data(), bound_size(), p, t, Type::Object);
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  const LookupResult r = lookup_noexcept_t<true>(base, bound, ofs, {}, index);
+  return decode_node_ofs_noexcept(base, bound, r.ptr, r.type, Type::Object);
 }
 std::optional<size_t> Buffer::arr_try_get_arr(size_t ofs,
                                               uint32_t index) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = arr_get_impl_noexcept(ofs, index, t);
-  return decode_node_ofs_noexcept(data(), bound_size(), p, t, Type::Array);
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  const LookupResult r = lookup_noexcept_t<true>(base, bound, ofs, {}, index);
+  return decode_node_ofs_noexcept(base, bound, r.ptr, r.type, Type::Array);
 }
 
 Iterator Buffer::begin(size_t ofs) const {
@@ -1986,42 +2005,32 @@ inline const std::byte *view_arr_get_throwing(const uint8_t *base, size_t bound,
 
 std::optional<bool>
 BufferView::try_get_bool(size_t ofs, const HashedKey &key) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = get_impl_noexcept_t<false>(
-      m_data, m_size, ofs, key.key, key.hash, t, nullptr);
-  return decode_bool_noexcept(m_data, m_size, p, t);
+  const LookupResult r = lookup_noexcept_t<false>(m_data, m_size, ofs, key.key, key.hash);
+  return decode_bool_noexcept(m_data, m_size, r.ptr, r.type);
 }
 
 std::optional<int64_t>
 BufferView::try_get_i64(size_t ofs, const HashedKey &key) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = get_impl_noexcept_t<false>(
-      m_data, m_size, ofs, key.key, key.hash, t, nullptr);
-  return decode_i64_noexcept(m_data, m_size, p, t);
+  const LookupResult r = lookup_noexcept_t<false>(m_data, m_size, ofs, key.key, key.hash);
+  return decode_i64_noexcept(m_data, m_size, r.ptr, r.type);
 }
 
 std::optional<double>
 BufferView::try_get_f64(size_t ofs, const HashedKey &key) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = get_impl_noexcept_t<false>(
-      m_data, m_size, ofs, key.key, key.hash, t, nullptr);
-  return decode_f64_noexcept(m_data, m_size, p, t);
+  const LookupResult r = lookup_noexcept_t<false>(m_data, m_size, ofs, key.key, key.hash);
+  return decode_f64_noexcept(m_data, m_size, r.ptr, r.type);
 }
 
 std::optional<std::string_view>
 BufferView::try_get_str(size_t ofs, const HashedKey &key) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = get_impl_noexcept_t<false>(
-      m_data, m_size, ofs, key.key, key.hash, t, nullptr);
-  return decode_str_noexcept(m_data, m_size, p, t);
+  const LookupResult r = lookup_noexcept_t<false>(m_data, m_size, ofs, key.key, key.hash);
+  return decode_str_noexcept(m_data, m_size, r.ptr, r.type);
 }
 
 std::optional<std::span<const std::byte>>
 BufferView::try_get_bytes(size_t ofs, const HashedKey &key) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = get_impl_noexcept_t<false>(
-      m_data, m_size, ofs, key.key, key.hash, t, nullptr);
-  return decode_bytes_noexcept(m_data, m_size, p, t);
+  const LookupResult r = lookup_noexcept_t<false>(m_data, m_size, ofs, key.key, key.hash);
+  return decode_bytes_noexcept(m_data, m_size, r.ptr, r.type);
 }
 
 std::optional<size_t>
