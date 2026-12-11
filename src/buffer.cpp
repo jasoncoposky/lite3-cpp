@@ -893,12 +893,12 @@ bool Buffer::erase(size_t ofs, const HashedKey &key) {
   if (m_used_size < config::node_size || ofs > m_used_size - config::node_size) {
     throw exception("Invalid offset");
   }
-  if (is_view()) [[unlikely]] {
-    materialize_if_view();
-  }
 
-  const uint8_t *base = m_data.data();
+  const uint8_t *base = data();
   const size_t data_sz = bound_size();
+  if (base == nullptr) [[unlikely]] {
+    return false;
+  }
   const size_t max_node_ofs = data_sz - sizeof(PackedNodeLayout);
   size_t node_ofs = ofs;
   size_t depth = 0;
@@ -953,7 +953,10 @@ bool Buffer::erase(size_t ofs, const HashedKey &key) {
 
       if (found) [[likely]] {
         if (matched_val_ofs < data_sz &&
-            m_data[matched_val_ofs] != static_cast<uint8_t>(Type::Invalid)) {
+            base[matched_val_ofs] < static_cast<uint8_t>(Type::Invalid)) {
+          if (is_view()) [[unlikely]] {
+            materialize_if_view();
+          }
           m_data[matched_val_ofs] = static_cast<uint8_t>(Type::Invalid);
           MutableNodeView root_node(
               reinterpret_cast<PackedNodeLayout *>(m_data.data()));
@@ -1133,6 +1136,9 @@ void compact_walk_node(const uint8_t *base, size_t bound, size_t node_ofs,
   const auto *packed =
       reinterpret_cast<const PackedNodeLayout *>(base + node_ofs);
   NodeView node(packed);
+  if (node.type() != (is_array ? Type::Array : Type::Object)) {
+    throw exception("Corrupt nested node");
+  }
   const uint32_t kc = node.key_count();
   const bool has_children = (packed->child_ofs[0] != 0);
 

@@ -1442,5 +1442,95 @@ TEST_F(BufferTest, CompactReclaimsTombstonesAndDeadPayloads) {
   EXPECT_NE(nested_js.find("\"live_in_arr\":99"), std::string::npos);
 }
 
+TEST_F(BufferTest, EraseAndCompactEdgeCasesCoWCollisionsNullAndEmpty) {
+  // 1. CoW view lazy materialization on erase(): miss stays view, hit materializes without mutating src
+  lite3cpp::Buffer src;
+  src.init_object();
+  src.set_str(0, "keep", "original");
+  src.set_str(0, "drop", std::string(256, 'd'));
+
+  lite3cpp::Buffer view = lite3cpp::Buffer::from_view(src.data(), src.size());
+  EXPECT_TRUE(view.is_view());
+  EXPECT_FALSE(view.erase(0, "missing"));
+  EXPECT_TRUE(view.is_view());
+
+  EXPECT_TRUE(view.erase(0, "drop"));
+  EXPECT_FALSE(view.is_view());
+  EXPECT_EQ(view.get_type_noexcept(0, "drop"), lite3cpp::Type::Invalid);
+  EXPECT_EQ(src.try_get_str(0, "drop"), std::optional<std::string_view>{std::string(256, 'd')});
+
+  // No-op erase on already-erased key in a view stays a view
+  lite3cpp::Buffer erased_view = lite3cpp::Buffer::from_view(view.data(), view.size());
+  EXPECT_TRUE(erased_view.is_view());
+  EXPECT_FALSE(erased_view.erase(0, "drop"));
+  EXPECT_TRUE(erased_view.is_view());
+
+  // compact() on a CoW view produces a compacted owned buffer without mutating source
+  const size_t view_size_before = erased_view.size();
+  erased_view.compact();
+  EXPECT_FALSE(erased_view.is_view());
+  EXPECT_LT(erased_view.size(), view_size_before);
+  EXPECT_EQ(erased_view.try_get_str(0, "keep"), std::optional<std::string_view>{"original"});
+  EXPECT_EQ(erased_view.get_type_noexcept(0, "drop"), lite3cpp::Type::Invalid);
+
+  // 2. Forced hash collisions with erase() and re-insert
+  lite3cpp::Buffer coll;
+  coll.init_object();
+  const lite3cpp::HashedKey k1("k1", 42u);
+  const lite3cpp::HashedKey k2("k2", 42u);
+  coll.set_str(0, k1, "v1");
+  coll.set_str(0, k2, "v2");
+
+  EXPECT_TRUE(coll.erase(0, k1));
+  EXPECT_FALSE(coll.erase(0, k1));
+  EXPECT_FALSE(coll.try_get_str(0, k1).has_value());
+  EXPECT_EQ(coll.try_get_str(0, k2), std::optional<std::string_view>{"v2"});
+
+  // Re-insert k1 with new value; k2 still intact and erasable
+  coll.set_str(0, k1, "v1_reborn");
+  EXPECT_EQ(coll.try_get_str(0, k1), std::optional<std::string_view>{"v1_reborn"});
+  EXPECT_TRUE(coll.erase(0, k2));
+  EXPECT_FALSE(coll.try_get_str(0, k2).has_value());
+  EXPECT_EQ(coll.try_get_str(0, k1), std::optional<std::string_view>{"v1_reborn"});
+
+  // 3. Re-inserting Type::Null over an erased key
+  coll.set_null(0, k2);
+  EXPECT_EQ(coll.get_type_noexcept(0, k2), lite3cpp::Type::Null);
+  std::string coll_js = lite3cpp::lite3_json::to_json_string(coll, 0);
+  EXPECT_NE(coll_js.find("\"k2\":null"), std::string::npos);
+
+  // 4. Erasing all keys in an object -> empty iterator, "{}", compact() shrinks to node_size
+  EXPECT_TRUE(coll.erase(0, k1));
+  EXPECT_TRUE(coll.erase(0, k2));
+  EXPECT_EQ(coll.begin(0), coll.end(0));
+  EXPECT_EQ(lite3cpp::lite3_json::to_json_string(coll, 0), "{}");
+  coll.compact();
+  EXPECT_EQ(coll.size(), lite3cpp::config::node_size);
+  EXPECT_EQ(coll.begin(0), coll.end(0));
+
+  // 5. compact() on a root Array
+  lite3cpp::Buffer root_arr;
+  root_arr.init_array();
+  root_arr.arr_append_i64(0, 10);
+  size_t elem_obj = root_arr.arr_append_obj(0);
+  root_arr.set_str(elem_obj, "live", "ok");
+  root_arr.set_str(elem_obj, "dead", std::string(512, 'z'));
+  EXPECT_TRUE(root_arr.erase(elem_obj, "dead"));
+
+  // erase() on an Array node returns false without mutating/materializing
+  lite3cpp::Buffer arr_view = lite3cpp::Buffer::from_view(root_arr.data(), root_arr.size());
+  EXPECT_FALSE(arr_view.erase(0, "anything"));
+  EXPECT_TRUE(arr_view.is_view());
+
+  const size_t arr_before = root_arr.size();
+  root_arr.compact();
+  EXPECT_LT(root_arr.size(), arr_before);
+  EXPECT_EQ(root_arr.arr_try_get_i64(0, 0), std::optional<int64_t>{10});
+  auto compacted_elem = root_arr.arr_try_get_obj(0, 1);
+  ASSERT_TRUE(compacted_elem.has_value());
+  EXPECT_EQ(root_arr.try_get_str(*compacted_elem, "live"), std::optional<std::string_view>{"ok"});
+  EXPECT_EQ(root_arr.get_type_noexcept(*compacted_elem, "dead"), lite3cpp::Type::Invalid);
+}
+
 
 
