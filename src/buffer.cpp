@@ -215,8 +215,12 @@ void Buffer::init_array() { init_structure(Type::Array); }
 // Internal iterative set implementation
 size_t Buffer::set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
                         size_t val_len, const void *val_ptr, Type type,
-                        bool is_append) {
+                        bool is_append, size_t payload_alignment) {
   ScopedMetric sm("set");
+  if (payload_alignment == 0 || payload_alignment > 16 ||
+      (payload_alignment & (payload_alignment - 1)) != 0) {
+    throw exception("Invalid alignment");
+  }
   if (m_used_size < config::node_size || ofs > m_used_size - config::node_size) {
     throw exception("Invalid offset");
   }
@@ -523,10 +527,14 @@ size_t Buffer::set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
         throw exception("Corrupted value in buffer");
       }
 
+      const bool alignment_ok =
+          !(type == Type::Bytes && payload_alignment > 1) ||
+          (((vo + 1 + sizeof(uint32_t)) % payload_alignment) == 0);
       if (type != Type::Object && type != Type::Array &&
           existing_type != Type::Object && existing_type != Type::Array &&
           existing_type != Type::Invalid &&
-          existing_total_len == val_total_len) {
+          existing_total_len == val_total_len &&
+          alignment_ok) {
         // Overwrite in place!
         size_t vstart = vo + 1;                  // Skip Type
         m_data[vo] = static_cast<uint8_t>(type); // Update Type
@@ -557,7 +565,20 @@ size_t Buffer::set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
       if (klen > SIZE_MAX - val_total_len) {
         throw exception("Buffer size overflow");
       }
-      ensure_capacity_and_rebase(klen + val_total_len);
+      size_t pad = 0;
+      if (type == Type::Bytes && payload_alignment > 1) {
+        const size_t payload_ofs = m_used_size + klen + 1 + sizeof(uint32_t);
+        pad = (payload_alignment - (payload_ofs % payload_alignment)) %
+              payload_alignment;
+      }
+      if (pad > SIZE_MAX - (klen + val_total_len)) {
+        throw exception("Buffer size overflow");
+      }
+      ensure_capacity_and_rebase(pad + klen + val_total_len);
+      if (pad > 0) {
+        std::memset(m_data.data() + m_used_size, 0, pad);
+        m_used_size += pad;
+      }
       // Re-acquire pointers after resize
       node_ptr = reinterpret_cast<PackedNodeLayout *>(m_data.data() + node_ofs);
       MutableNodeView(node_ptr).set_kv_offset(i, static_cast<uint32_t>(m_used_size));
@@ -609,7 +630,20 @@ size_t Buffer::set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
       if (klen > SIZE_MAX - vlen) {
         throw exception("Buffer size overflow");
       }
-      ensure_capacity_and_rebase(klen + vlen);
+      size_t pad = 0;
+      if (type == Type::Bytes && payload_alignment > 1) {
+        const size_t payload_ofs = m_used_size + klen + 1 + sizeof(uint32_t);
+        pad = (payload_alignment - (payload_ofs % payload_alignment)) %
+              payload_alignment;
+      }
+      if (pad > SIZE_MAX - (klen + vlen)) {
+        throw exception("Buffer size overflow");
+      }
+      ensure_capacity_and_rebase(pad + klen + vlen);
+      if (pad > 0) {
+        std::memset(m_data.data() + m_used_size, 0, pad);
+        m_used_size += pad;
+      }
       node_ptr = reinterpret_cast<PackedNodeLayout *>(m_data.data() + node_ofs);
       MutableNodeView node_upd(node_ptr);
 
@@ -804,6 +838,17 @@ void Buffer::set_bytes(size_t ofs, const HashedKey& key,
 std::span<std::byte> Buffer::set_bytes_uninitialized(size_t ofs, const HashedKey& key,
                                                      size_t len) {
   size_t vo = set_impl(ofs, key.key, key.hash, len, nullptr, Type::Bytes);
+  return {reinterpret_cast<std::byte *>(m_data.data() + vo + 1 +
+                                        sizeof(uint32_t)),
+          len};
+}
+std::span<std::byte> Buffer::set_bytes_aligned_uninitialized(
+    size_t ofs, const HashedKey& key, size_t len, size_t alignment) {
+  if (alignment == 0 || alignment > 16 || (alignment & (alignment - 1)) != 0) {
+    throw exception("Invalid alignment");
+  }
+  size_t vo = set_impl(ofs, key.key, key.hash, len, nullptr, Type::Bytes, false,
+                       alignment);
   return {reinterpret_cast<std::byte *>(m_data.data() + vo + 1 +
                                         sizeof(uint32_t)),
           len};
@@ -1763,6 +1808,31 @@ Buffer::try_get_bytes(size_t ofs, const HashedKey& key) const noexcept {
   Type t = Type::Invalid;
   const std::byte *p = get_impl_noexcept(ofs, key.key, key.hash, t);
   return decode_bytes_noexcept(data(), bound_size(), p, t);
+}
+std::span<std::byte> Buffer::try_get_bytes_mut(size_t ofs,
+                                               const HashedKey& key) {
+  Type t = Type::Invalid;
+  const std::byte *p = get_impl_noexcept(ofs, key.key, key.hash, t);
+  if (p == nullptr || t != Type::Bytes) {
+    return {};
+  }
+  const uint8_t *base = data();
+  const size_t rem =
+      bound_size() -
+      static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - base);
+  if (rem < sizeof(uint32_t)) {
+    return {};
+  }
+  uint32_t sz = 0;
+  std::memcpy(&sz, p, sizeof(uint32_t));
+  if (sz > rem - sizeof(uint32_t)) {
+    return {};
+  }
+  const size_t payload_ofs =
+      static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - base) +
+      sizeof(uint32_t);
+  materialize_if_view();
+  return {reinterpret_cast<std::byte *>(m_data.data() + payload_ofs), sz};
 }
 std::optional<size_t> Buffer::try_get_obj(size_t ofs,
                                           const HashedKey& key) const noexcept {

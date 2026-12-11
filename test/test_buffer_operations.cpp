@@ -1638,6 +1638,135 @@ TEST_F(BufferTest, BufferViewIteratorTraversesObjectAndArrayAndSkipsTombstones) 
   EXPECT_EQ(cyclic_view.arr_size(0), 0u);
 }
 
+TEST_F(BufferTest, AlignedBytesUninitializedAndMutableAccess) {
+  lite3cpp::Buffer buf;
+  buf.init_object();
+
+  // Insert an odd-length string so m_used_size is unaligned
+  buf.set_str(0, "odd", "abc");
+  ASSERT_NE(buf.size() % 16u, 0u);
+
+  const size_t alignments[] = {1, 4, 8, 16};
+  for (size_t alignment : alignments) {
+    // Keep nudging m_used_size off-alignment before each aligned allocation
+    buf.set_str(0, "pad_" + std::to_string(alignment), "x");
+
+    const std::string key = "slab_" + std::to_string(alignment);
+    std::span<std::byte> sp =
+        buf.set_bytes_aligned_uninitialized(0, key, 64, alignment);
+    ASSERT_EQ(sp.size(), 64u);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(sp.data()) % alignment, 0u);
+
+    for (size_t i = 0; i < sp.size(); ++i) {
+      sp[i] = static_cast<std::byte>((alignment + i) & 0xFFu);
+    }
+
+    std::span<std::byte> mut_sp = buf.try_get_bytes_mut(0, key);
+    ASSERT_EQ(mut_sp.size(), 64u);
+    EXPECT_EQ(mut_sp.data(), sp.data());
+    EXPECT_EQ(std::memcmp(mut_sp.data(), sp.data(), 64), 0);
+    EXPECT_EQ(mut_sp[0], static_cast<std::byte>(alignment & 0xFFu));
+
+    // Mutate byte 0 and verify try_get_bytes reflects the mutation
+    mut_sp[0] = std::byte{0xFE};
+    auto ro_sp = buf.try_get_bytes(0, key);
+    ASSERT_TRUE(ro_sp.has_value());
+    ASSERT_EQ(ro_sp->size(), 64u);
+    EXPECT_EQ((*ro_sp)[0], std::byte{0xFE});
+    EXPECT_EQ((*ro_sp)[1], static_cast<std::byte>((alignment + 1) & 0xFFu));
+  }
+
+  // Invalid alignments must throw lite3cpp::exception
+  EXPECT_THROW(buf.set_bytes_aligned_uninitialized(0, "bad0", 16, 0),
+               lite3cpp::exception);
+  EXPECT_THROW(buf.set_bytes_aligned_uninitialized(0, "bad3", 16, 3),
+               lite3cpp::exception);
+  EXPECT_THROW(buf.set_bytes_aligned_uninitialized(0, "bad32", 16, 32),
+               lite3cpp::exception);
+
+  // try_get_bytes_mut on a Buffer::from_view(...) preserves lazy CoW semantics
+  lite3cpp::Buffer view = lite3cpp::Buffer::from_view(buf.data(), buf.size());
+  EXPECT_TRUE(view.is_view());
+
+  // Missing key -> empty span, remains a view
+  EXPECT_TRUE(view.try_get_bytes_mut(0, "nonexistent").empty());
+  EXPECT_TRUE(view.is_view());
+
+  // Wrong-type key -> empty span, remains a view
+  EXPECT_TRUE(view.try_get_bytes_mut(0, "odd").empty());
+  EXPECT_TRUE(view.is_view());
+
+  // Existing Type::Bytes key -> materializes, returns writable span, source untouched
+  std::span<std::byte> view_mut = view.try_get_bytes_mut(0, "slab_16");
+  EXPECT_FALSE(view.is_view());
+  ASSERT_EQ(view_mut.size(), 64u);
+  EXPECT_EQ(view_mut[0], std::byte{0xFE});
+  view_mut[0] = std::byte{0x42};
+
+  auto view_ro = view.try_get_bytes(0, "slab_16");
+  ASSERT_TRUE(view_ro.has_value());
+  EXPECT_EQ((*view_ro)[0], std::byte{0x42});
+
+  auto src_ro = buf.try_get_bytes(0, "slab_16");
+  ASSERT_TRUE(src_ro.has_value());
+  EXPECT_EQ((*src_ro)[0], std::byte{0xFE});
+
+  // Overwriting an existing key with set_bytes_aligned_uninitialized:
+  // 1) Same-size aligned key reuses in-place and preserves alignment
+  {
+    const size_t size_before = buf.size();
+    const std::byte *ptr_before = buf.try_get_bytes_mut(0, "slab_16").data();
+    std::span<std::byte> reused =
+        buf.set_bytes_aligned_uninitialized(0, "slab_16", 64, 16);
+    ASSERT_EQ(reused.size(), 64u);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(reused.data()) % 16u, 0u);
+    EXPECT_EQ(reused.data(), ptr_before);
+    EXPECT_EQ(buf.size(), size_before);
+  }
+
+  // 2) Different-size overwrite relocates and preserves alignment
+  {
+    buf.set_str(0, "nudge_diff", "z");
+    std::span<std::byte> grown =
+        buf.set_bytes_aligned_uninitialized(0, "slab_16", 96, 16);
+    ASSERT_EQ(grown.size(), 96u);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(grown.data()) % 16u, 0u);
+    grown[95] = std::byte{0x7A};
+    auto got = buf.try_get_bytes(0, "slab_16");
+    ASSERT_TRUE(got.has_value());
+    ASSERT_EQ(got->size(), 96u);
+    EXPECT_EQ((*got)[95], std::byte{0x7A});
+  }
+
+  // 3) Same-size overwrite of an unaligned existing Type::Bytes payload must
+  //    relocate to an aligned offset rather than reusing the unaligned slot
+  {
+    lite3cpp::Buffer ubuf;
+    ubuf.init_object();
+    std::string unaligned_key;
+    std::byte *unaligned_ptr = nullptr;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+      ubuf.set_str(0, "u_" + std::to_string(attempt), "a");
+      std::string k = "unaligned_blob_" + std::to_string(attempt);
+      std::span<std::byte> sp = ubuf.set_bytes_uninitialized(0, k, 32);
+      if (reinterpret_cast<uintptr_t>(sp.data()) % 16u != 0u) {
+        unaligned_key = k;
+        unaligned_ptr = sp.data();
+        break;
+      }
+    }
+    ASSERT_FALSE(unaligned_key.empty());
+    ASSERT_NE(reinterpret_cast<uintptr_t>(unaligned_ptr) % 16u, 0u);
+
+    std::span<std::byte> relocated =
+        ubuf.set_bytes_aligned_uninitialized(0, unaligned_key, 32, 16);
+    ASSERT_EQ(relocated.size(), 32u);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(relocated.data()) % 16u, 0u);
+    EXPECT_NE(relocated.data(), unaligned_ptr);
+  }
+}
+
+
 
 
 

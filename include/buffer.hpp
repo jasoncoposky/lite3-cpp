@@ -59,6 +59,10 @@ public:
                  std::span<const std::byte> value);
   std::span<std::byte> set_bytes_uninitialized(size_t ofs, const HashedKey& key,
                                                size_t len);
+  std::span<std::byte> set_bytes_aligned_uninitialized(size_t ofs,
+                                                       const HashedKey& key,
+                                                       size_t len,
+                                                       size_t alignment);
   size_t set_obj(size_t ofs, const HashedKey& key);
   size_t set_arr(size_t ofs, const HashedKey& key);
 
@@ -90,6 +94,7 @@ public:
                                               const HashedKey& key) const noexcept;
   std::optional<std::span<const std::byte>>
   try_get_bytes(size_t ofs, const HashedKey& key) const noexcept;
+  std::span<std::byte> try_get_bytes_mut(size_t ofs, const HashedKey& key);
   std::optional<size_t> try_get_obj(size_t ofs, const HashedKey& key) const noexcept;
   std::optional<size_t> try_get_arr(size_t ofs, const HashedKey& key) const noexcept;
 
@@ -176,7 +181,7 @@ private:
   // Returns the offset of the value data in the buffer
   size_t set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
                   size_t val_len, const void *val_ptr, Type type,
-                  bool is_append = false);
+                  bool is_append = false, size_t payload_alignment = 1);
 
   // Splits a full child node
   void split_child(size_t parent_ofs, int index, size_t child_ofs);
