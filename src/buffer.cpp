@@ -525,6 +525,7 @@ size_t Buffer::set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
 
       if (type != Type::Object && type != Type::Array &&
           existing_type != Type::Object && existing_type != Type::Array &&
+          existing_type != Type::Invalid &&
           existing_total_len == val_total_len) {
         // Overwrite in place!
         size_t vstart = vo + 1;                  // Skip Type
@@ -885,6 +886,316 @@ size_t Buffer::set_arr(size_t ofs, const HashedKey& key) {
   n.set_gen_type(1, Type::Array);
   m_used_size += config::node_size;
   return pos;
+}
+
+bool Buffer::erase(size_t ofs, const HashedKey &key) {
+  ScopedMetric sm("erase");
+  if (m_used_size < config::node_size || ofs > m_used_size - config::node_size) {
+    throw exception("Invalid offset");
+  }
+  if (is_view()) [[unlikely]] {
+    materialize_if_view();
+  }
+
+  const uint8_t *base = m_data.data();
+  const size_t data_sz = bound_size();
+  const size_t max_node_ofs = data_sz - sizeof(PackedNodeLayout);
+  size_t node_ofs = ofs;
+  size_t depth = 0;
+
+  while (true) {
+    if (node_ofs > max_node_ofs) [[unlikely]] {
+      return false;
+    }
+    if (depth > config::tree_height_max) [[unlikely]] {
+      throw exception("Corrupt B-tree: max height exceeded");
+    }
+
+    const auto *packed =
+        reinterpret_cast<const PackedNodeLayout *>(base + node_ofs);
+    NodeView node(packed);
+    if (node.type() != Type::Object) [[unlikely]] {
+      return false;
+    }
+
+    const int count = static_cast<int>(node.key_count());
+    int i = find_hash_slot(packed, count, key.hash);
+    if (i < count && packed->hashes[i] == key.hash) {
+      size_t matched_val_ofs = 0;
+      bool found = false;
+      const size_t vo0 = packed->kv_ofs[i];
+      uint32_t klen0 = 0;
+      size_t tb0 = 0;
+      if (!decode_key_tag(base, data_sz, vo0, klen0, tb0)) [[unlikely]] {
+        return false;
+      }
+      if (static_cast<size_t>(klen0 - 1) == key.key.size() &&
+          (key.key.empty() ||
+           std::memcmp(base + vo0 + tb0, key.key.data(), key.key.size()) == 0)) [[likely]] {
+        matched_val_ofs = vo0 + tb0 + klen0;
+        found = true;
+      } else {
+        bool corrupt_tag = false;
+        while (i < count && packed->hashes[i] == key.hash) {
+          int kcmp = compare_key_only(base, data_sz, node, i, key.key,
+                                      matched_val_ofs, &corrupt_tag);
+          if (corrupt_tag) [[unlikely]] {
+            return false;
+          }
+          if (kcmp < 0) {
+            ++i;
+          } else {
+            found = (kcmp == 0);
+            break;
+          }
+        }
+      }
+
+      if (found) [[likely]] {
+        if (matched_val_ofs < data_sz &&
+            m_data[matched_val_ofs] != static_cast<uint8_t>(Type::Invalid)) {
+          m_data[matched_val_ofs] = static_cast<uint8_t>(Type::Invalid);
+          MutableNodeView root_node(
+              reinterpret_cast<PackedNodeLayout *>(m_data.data()));
+          root_node.set_gen_type(root_node.generation() + 1, root_node.type());
+          if (ofs != 0) {
+            MutableNodeView target_node(
+                reinterpret_cast<PackedNodeLayout *>(m_data.data() + ofs));
+            target_node.set_gen_type(target_node.generation() + 1,
+                                     target_node.type());
+          }
+          return true;
+        }
+        return false;
+      }
+    }
+
+    if (packed->child_ofs[0] != 0 && packed->child_ofs[i] != 0) {
+      node_ofs = packed->child_ofs[i];
+      ++depth;
+      continue;
+    }
+
+    return false;
+  }
+}
+
+namespace {
+
+void compact_walk_node(const uint8_t *base, size_t bound, size_t node_ofs,
+                       bool is_array, Buffer &out, size_t dst_ofs,
+                       size_t btree_depth, size_t nesting_depth);
+
+void compact_copy_value(const uint8_t *base, size_t bound, size_t val_ofs,
+                        Buffer &out, size_t dst_ofs, bool is_array_dst,
+                        const HashedKey &key, size_t nesting_depth) {
+  if (val_ofs >= bound) {
+    throw exception("Corrupt value offset");
+  }
+  const Type t = static_cast<Type>(base[val_ofs]);
+  if (t == Type::Invalid) {
+    return;
+  }
+  const size_t rem = bound - (val_ofs + 1);
+  switch (t) {
+  case Type::Null:
+    if (is_array_dst) {
+      out.arr_append_null(dst_ofs);
+    } else {
+      out.set_null(dst_ofs, key);
+    }
+    break;
+  case Type::Bool: {
+    if (rem < 1) {
+      throw exception("Corrupt value");
+    }
+    const bool v = (base[val_ofs + 1] != 0);
+    if (is_array_dst) {
+      out.arr_append_bool(dst_ofs, v);
+    } else {
+      out.set_bool(dst_ofs, key, v);
+    }
+    break;
+  }
+  case Type::Int64: {
+    if (rem < sizeof(int64_t)) {
+      throw exception("Corrupt value");
+    }
+    int64_t v = 0;
+    std::memcpy(&v, base + val_ofs + 1, sizeof(v));
+    if (is_array_dst) {
+      out.arr_append_i64(dst_ofs, v);
+    } else {
+      out.set_i64(dst_ofs, key, v);
+    }
+    break;
+  }
+  case Type::Float64: {
+    if (rem < sizeof(double)) {
+      throw exception("Corrupt value");
+    }
+    double v = 0.0;
+    std::memcpy(&v, base + val_ofs + 1, sizeof(v));
+    if (is_array_dst) {
+      out.arr_append_f64(dst_ofs, v);
+    } else {
+      out.set_f64(dst_ofs, key, v);
+    }
+    break;
+  }
+  case Type::String: {
+    if (rem < sizeof(uint32_t)) {
+      throw exception("Corrupt string length");
+    }
+    uint32_t sz = 0;
+    std::memcpy(&sz, base + val_ofs + 1, sizeof(sz));
+    if (sz > rem - sizeof(uint32_t)) {
+      throw exception("Corrupt string length");
+    }
+    std::string_view sv(
+        reinterpret_cast<const char *>(base + val_ofs + 1 + sizeof(sz)), sz);
+    if (is_array_dst) {
+      out.arr_append_str(dst_ofs, sv);
+    } else {
+      out.set_str(dst_ofs, key, sv);
+    }
+    break;
+  }
+  case Type::Bytes: {
+    if (rem < sizeof(uint32_t)) {
+      throw exception("Corrupt bytes length");
+    }
+    uint32_t sz = 0;
+    std::memcpy(&sz, base + val_ofs + 1, sizeof(sz));
+    if (sz > rem - sizeof(uint32_t)) {
+      throw exception("Corrupt bytes length");
+    }
+    std::span<const std::byte> sp(
+        reinterpret_cast<const std::byte *>(base + val_ofs + 1 + sizeof(sz)),
+        sz);
+    if (is_array_dst) {
+      out.arr_append_bytes(dst_ofs, sp);
+    } else {
+      out.set_bytes(dst_ofs, key, sp);
+    }
+    break;
+  }
+  case Type::Object: {
+    if (nesting_depth >= 64) {
+      throw exception("Nesting depth exceeded");
+    }
+    if (rem < config::node_size) {
+      throw exception("Corrupt nested node");
+    }
+    NodeView nested(
+        reinterpret_cast<const PackedNodeLayout *>(base + val_ofs + 1));
+    if (nested.type() != Type::Object) {
+      throw exception("Corrupt nested node");
+    }
+    const size_t child_dst =
+        is_array_dst ? out.arr_append_obj(dst_ofs) : out.set_obj(dst_ofs, key);
+    compact_walk_node(base, bound, val_ofs + 1, false, out, child_dst, 0,
+                      nesting_depth + 1);
+    break;
+  }
+  case Type::Array: {
+    if (nesting_depth >= 64) {
+      throw exception("Nesting depth exceeded");
+    }
+    if (rem < config::node_size) {
+      throw exception("Corrupt nested node");
+    }
+    NodeView nested(
+        reinterpret_cast<const PackedNodeLayout *>(base + val_ofs + 1));
+    if (nested.type() != Type::Array) {
+      throw exception("Corrupt nested node");
+    }
+    const size_t child_dst =
+        is_array_dst ? out.arr_append_arr(dst_ofs) : out.set_arr(dst_ofs, key);
+    compact_walk_node(base, bound, val_ofs + 1, true, out, child_dst, 0,
+                      nesting_depth + 1);
+    break;
+  }
+  default:
+    break;
+  }
+}
+
+void compact_walk_node(const uint8_t *base, size_t bound, size_t node_ofs,
+                       bool is_array, Buffer &out, size_t dst_ofs,
+                       size_t btree_depth, size_t nesting_depth) {
+  if (btree_depth > config::tree_height_max) {
+    throw exception("Corrupt B-tree: max height exceeded");
+  }
+  if (bound < config::node_size || node_ofs > bound - config::node_size) {
+    throw exception("Corrupt B-tree node offset");
+  }
+  const auto *packed =
+      reinterpret_cast<const PackedNodeLayout *>(base + node_ofs);
+  NodeView node(packed);
+  const uint32_t kc = node.key_count();
+  const bool has_children = (packed->child_ofs[0] != 0);
+
+  for (uint32_t i = 0; i < kc; ++i) {
+    if (has_children) {
+      const uint32_t child = packed->child_ofs[i];
+      if (child != 0) {
+        compact_walk_node(base, bound, child, is_array, out, dst_ofs,
+                          btree_depth + 1, nesting_depth);
+      }
+    }
+    const size_t kv_ofs = packed->kv_ofs[i];
+    if (is_array) {
+      compact_copy_value(base, bound, kv_ofs, out, dst_ofs, true, HashedKey{},
+                         nesting_depth);
+    } else {
+      uint32_t klen = 0;
+      size_t tag_bytes = 0;
+      if (!decode_key_tag(base, bound, kv_ofs, klen, tag_bytes)) {
+        throw exception("Corrupted key tag in buffer");
+      }
+      std::string_view key_sv(
+          reinterpret_cast<const char *>(base + kv_ofs + tag_bytes), klen - 1);
+      HashedKey hk(key_sv, packed->hashes[i]);
+      compact_copy_value(base, bound, kv_ofs + tag_bytes + klen, out, dst_ofs,
+                         false, hk, nesting_depth);
+    }
+  }
+  if (has_children) {
+    const uint32_t last_child = packed->child_ofs[kc];
+    if (last_child != 0) {
+      compact_walk_node(base, bound, last_child, is_array, out, dst_ofs,
+                        btree_depth + 1, nesting_depth);
+    }
+  }
+}
+
+} // namespace
+
+void Buffer::compact() {
+  ScopedMetric sm("compact");
+  const uint8_t *base = data();
+  const size_t bound = bound_size();
+  if (bound < config::node_size || base == nullptr) {
+    return;
+  }
+
+  NodeView root_node(reinterpret_cast<const PackedNodeLayout *>(base));
+  const Type root_type = root_node.type();
+  if (root_type != Type::Object && root_type != Type::Array) {
+    return;
+  }
+
+  Buffer out;
+  if (root_type == Type::Object) {
+    out.init_object();
+    compact_walk_node(base, bound, 0, false, out, 0, 0, 0);
+  } else {
+    out.init_array();
+    compact_walk_node(base, bound, 0, true, out, 0, 0, 0);
+  }
+
+  *this = std::move(out);
 }
 
 // Dedicated rightmost-descent array append (index == current_size is strictly

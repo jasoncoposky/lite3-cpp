@@ -1280,5 +1280,167 @@ TEST_F(BufferTest, BufferViewTrivialReadOnlyAndSafety) {
   EXPECT_FALSE(trunc_view.try_get_i64(0, "i"_hk).has_value());
 }
 
+TEST_F(BufferTest, EraseMarksTombstoneAndSkipsInReadIterAndJson) {
+  lite3cpp::Buffer buf;
+  buf.init_object();
+  buf.set_i64(0, "a", 10);
+  buf.set_str(0, "b", "hello");
+  buf.set_i64(0, "c", 30);
+
+  auto active_it = buf.begin(0);
+  ASSERT_NE(active_it, buf.end(0));
+
+  EXPECT_TRUE(buf.erase(0, "b"));
+  EXPECT_THROW({ (void)*active_it; }, lite3cpp::exception);
+  EXPECT_THROW({ ++active_it; }, lite3cpp::exception);
+
+  EXPECT_FALSE(buf.erase(0, "b"));
+  EXPECT_FALSE(buf.erase(0, "missing"));
+
+  EXPECT_FALSE(buf.try_get_str(0, "b").has_value());
+  EXPECT_EQ(buf.get_type_noexcept(0, "b"), lite3cpp::Type::Invalid);
+  EXPECT_EQ(buf.try_get_i64(0, "a"), std::optional<int64_t>{10});
+  EXPECT_EQ(buf.try_get_i64(0, "c"), std::optional<int64_t>{30});
+
+  std::vector<std::string> seen_keys;
+  for (auto it = buf.begin(0); it != buf.end(0); ++it) {
+    seen_keys.emplace_back(it.key());
+  }
+  ASSERT_EQ(seen_keys.size(), 2u);
+  EXPECT_TRUE(std::find(seen_keys.begin(), seen_keys.end(), "a") != seen_keys.end());
+  EXPECT_TRUE(std::find(seen_keys.begin(), seen_keys.end(), "c") != seen_keys.end());
+  EXPECT_TRUE(std::find(seen_keys.begin(), seen_keys.end(), "b") == seen_keys.end());
+
+  std::string js = lite3cpp::lite3_json::to_json_string(buf, 0);
+  EXPECT_NE(js.find("\"a\":10"), std::string::npos);
+  EXPECT_NE(js.find("\"c\":30"), std::string::npos);
+  EXPECT_EQ(js.find("\"b\""), std::string::npos);
+
+  // Re-inserting an erased key reuses the slot without creating duplicates
+  buf.set_str(0, "b", "world");
+  EXPECT_EQ(buf.try_get_str(0, "b"), std::optional<std::string_view>{"world"});
+
+  size_t count_after_reinsert = 0;
+  size_t b_count = 0;
+  for (auto it = buf.begin(0); it != buf.end(0); ++it) {
+    if (it.key() == "b") {
+      ++b_count;
+    }
+    ++count_after_reinsert;
+  }
+  EXPECT_EQ(count_after_reinsert, 3u);
+  EXPECT_EQ(b_count, 1u);
+}
+
+TEST_F(BufferTest, CompactReclaimsTombstonesAndDeadPayloads) {
+  lite3cpp::Buffer buf;
+  buf.init_object();
+
+  for (int i = 0; i < 64; ++i) {
+    std::string k = "k" + std::to_string(i);
+    std::string v(128, static_cast<char>('a' + (i % 26)));
+    buf.set_str(0, k, v);
+  }
+
+  for (int i = 0; i < 56; ++i) {
+    EXPECT_TRUE(buf.erase(0, "k" + std::to_string(i)));
+  }
+
+  const size_t size_before = buf.size();
+  buf.compact();
+  const size_t size_after = buf.size();
+
+  EXPECT_LT(size_after * 2, size_before);
+
+  for (int i = 0; i < 56; ++i) {
+    EXPECT_EQ(buf.get_type_noexcept(0, "k" + std::to_string(i)), lite3cpp::Type::Invalid);
+    EXPECT_FALSE(buf.try_get_str(0, "k" + std::to_string(i)).has_value());
+  }
+  for (int i = 56; i < 64; ++i) {
+    std::string expected(128, static_cast<char>('a' + (i % 26)));
+    auto got = buf.try_get_str(0, "k" + std::to_string(i));
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ(*got, expected);
+  }
+
+  // Compact on a nested Object + Array structure containing tombstones
+  lite3cpp::Buffer nested;
+  nested.init_object();
+  nested.set_null(0, "n");
+  nested.set_bool(0, "flag", true);
+  nested.set_i64(0, "num", -42);
+  nested.set_f64(0, "flt", 3.5);
+  const std::byte raw[] = {std::byte{0xDE}, std::byte{0xAD}, std::byte{0xBE}, std::byte{0xEF}};
+  nested.set_bytes(0, "bin", raw);
+  nested.set_str(0, "dead_root", std::string(512, 'x'));
+
+  size_t sub_obj = nested.set_obj(0, "child");
+  nested.set_str(sub_obj, "keep", "alive");
+  nested.set_str(sub_obj, "drop", std::string(512, 'y'));
+
+  size_t sub_arr = nested.set_arr(0, "arr");
+  nested.arr_append_null(sub_arr);
+  nested.arr_append_bool(sub_arr, false);
+  nested.arr_append_i64(sub_arr, 7);
+  nested.arr_append_f64(sub_arr, 2.25);
+  nested.arr_append_str(sub_arr, "elem");
+  nested.arr_append_bytes(sub_arr, raw);
+  size_t arr_obj = nested.arr_append_obj(sub_arr);
+  nested.set_i64(arr_obj, "live_in_arr", 99);
+  nested.set_str(arr_obj, "dead_in_arr", std::string(256, 'z'));
+  size_t arr_nested = nested.arr_append_arr(sub_arr);
+  nested.arr_append_i64(arr_nested, 123);
+
+  EXPECT_TRUE(nested.erase(0, "dead_root"));
+  EXPECT_TRUE(nested.erase(sub_obj, "drop"));
+  EXPECT_TRUE(nested.erase(arr_obj, "dead_in_arr"));
+
+  const size_t nested_before = nested.size();
+  nested.compact();
+  EXPECT_LT(nested.size(), nested_before);
+
+  EXPECT_EQ(nested.get_type_noexcept(0, "dead_root"), lite3cpp::Type::Invalid);
+  EXPECT_EQ(nested.get_type_noexcept(0, "n"), lite3cpp::Type::Null);
+  EXPECT_EQ(nested.try_get_bool(0, "flag"), std::optional<bool>{true});
+  EXPECT_EQ(nested.try_get_i64(0, "num"), std::optional<int64_t>{-42});
+  ASSERT_TRUE(nested.try_get_f64(0, "flt").has_value());
+  EXPECT_DOUBLE_EQ(*nested.try_get_f64(0, "flt"), 3.5);
+  auto bin = nested.try_get_bytes(0, "bin");
+  ASSERT_TRUE(bin.has_value());
+  ASSERT_EQ(bin->size(), 4u);
+  EXPECT_EQ((*bin)[0], std::byte{0xDE});
+  EXPECT_EQ((*bin)[3], std::byte{0xEF});
+
+  auto c_obj = nested.try_get_obj(0, "child");
+  ASSERT_TRUE(c_obj.has_value());
+  EXPECT_EQ(nested.try_get_str(*c_obj, "keep"), std::optional<std::string_view>{"alive"});
+  EXPECT_EQ(nested.get_type_noexcept(*c_obj, "drop"), lite3cpp::Type::Invalid);
+
+  auto c_arr = nested.try_get_arr(0, "arr");
+  ASSERT_TRUE(c_arr.has_value());
+  EXPECT_EQ(nested.arr_get_type(*c_arr, 0), lite3cpp::Type::Null);
+  EXPECT_EQ(nested.arr_try_get_bool(*c_arr, 1), std::optional<bool>{false});
+  EXPECT_EQ(nested.arr_try_get_i64(*c_arr, 2), std::optional<int64_t>{7});
+  ASSERT_TRUE(nested.arr_try_get_f64(*c_arr, 3).has_value());
+  EXPECT_DOUBLE_EQ(*nested.arr_try_get_f64(*c_arr, 3), 2.25);
+  EXPECT_EQ(nested.arr_try_get_str(*c_arr, 4), std::optional<std::string_view>{"elem"});
+  ASSERT_TRUE(nested.arr_try_get_bytes(*c_arr, 5).has_value());
+  EXPECT_EQ(nested.arr_try_get_bytes(*c_arr, 5)->size(), 4u);
+  auto c_arr_obj = nested.arr_try_get_obj(*c_arr, 6);
+  ASSERT_TRUE(c_arr_obj.has_value());
+  EXPECT_EQ(nested.try_get_i64(*c_arr_obj, "live_in_arr"), std::optional<int64_t>{99});
+  EXPECT_EQ(nested.get_type_noexcept(*c_arr_obj, "dead_in_arr"), lite3cpp::Type::Invalid);
+  auto c_arr_nested = nested.arr_try_get_arr(*c_arr, 7);
+  ASSERT_TRUE(c_arr_nested.has_value());
+  EXPECT_EQ(nested.arr_try_get_i64(*c_arr_nested, 0), std::optional<int64_t>{123});
+
+  std::string nested_js = lite3cpp::lite3_json::to_json_string(nested, 0);
+  EXPECT_EQ(nested_js.find("dead_root"), std::string::npos);
+  EXPECT_EQ(nested_js.find("drop"), std::string::npos);
+  EXPECT_EQ(nested_js.find("dead_in_arr"), std::string::npos);
+  EXPECT_NE(nested_js.find("\"keep\":\"alive\""), std::string::npos);
+  EXPECT_NE(nested_js.find("\"live_in_arr\":99"), std::string::npos);
+}
+
 
 

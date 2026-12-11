@@ -176,6 +176,9 @@ void Iterator::find_next() {
       // Pop exhausted leaf/internal nodes eagerly to avoid re-reading on next step
       m_depth--;
     }
+    if (m_current_value.value_type == Type::Invalid) [[unlikely]] {
+      continue;
+    }
     return;
   }
 

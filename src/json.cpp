@@ -123,6 +123,10 @@ std::string to_json_string(const Buffer &buffer, size_t ofs) {
       root = yyjson_mut_obj(doc);
       walk_btree_node<false>(
           base, bound, 0, [&](std::string_view key, size_t val_ofs) {
+            if (val_ofs < bound &&
+                static_cast<Type>(base[val_ofs]) == Type::Invalid) {
+              return;
+            }
             // Zero-copy key reference: buffer outlives doc.
             yyjson_mut_val *kval = yyjson_mut_strn(doc, key.data(), key.size());
             yyjson_mut_obj_add(root, kval,
@@ -132,6 +136,10 @@ std::string to_json_string(const Buffer &buffer, size_t ofs) {
       root = yyjson_mut_arr(doc);
       walk_btree_node<true>(
           base, bound, 0, [&](std::string_view, size_t val_ofs) {
+            if (val_ofs < bound &&
+                static_cast<Type>(base[val_ofs]) == Type::Invalid) {
+              return;
+            }
             yyjson_mut_arr_add_val(root,
                                    to_yyjson_val(buffer, val_ofs, doc, 1));
           });
@@ -370,6 +378,10 @@ static yyjson_mut_val *to_yyjson_val(const Buffer &buffer, size_t ofs,
     yyjson_mut_val *obj = yyjson_mut_obj(doc);
     walk_btree_node<false>(
         base, bound, ofs + 1, [&](std::string_view key, size_t val_ofs) {
+          if (val_ofs < bound &&
+              static_cast<Type>(base[val_ofs]) == Type::Invalid) {
+            return;
+          }
           yyjson_mut_val *kval = yyjson_mut_strn(doc, key.data(), key.size());
           yyjson_mut_obj_add(obj, kval,
                              to_yyjson_val(buffer, val_ofs, doc, depth + 1));
@@ -388,6 +400,10 @@ static yyjson_mut_val *to_yyjson_val(const Buffer &buffer, size_t ofs,
     yyjson_mut_val *arr = yyjson_mut_arr(doc);
     walk_btree_node<true>(
         base, bound, ofs + 1, [&](std::string_view, size_t val_ofs) {
+          if (val_ofs < bound &&
+              static_cast<Type>(base[val_ofs]) == Type::Invalid) {
+            return;
+          }
           yyjson_mut_arr_add_val(
               arr, to_yyjson_val(buffer, val_ofs, doc, depth + 1));
         });

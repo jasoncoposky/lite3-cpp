@@ -62,6 +62,9 @@ public:
   size_t set_obj(size_t ofs, const HashedKey& key);
   size_t set_arr(size_t ofs, const HashedKey& key);
 
+  bool erase(size_t ofs, const HashedKey& key);
+  void compact();
+
   void arr_append_null(size_t ofs);
   void arr_append_bool(size_t ofs, bool value);
   void arr_append_i64(size_t ofs, int64_t value);
