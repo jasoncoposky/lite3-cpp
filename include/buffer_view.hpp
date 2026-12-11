@@ -14,6 +14,57 @@
 
 namespace lite3cpp {
 
+// Immutable, noexcept, bounds-checked B-tree iterator for BufferView.
+class ViewIterator {
+public:
+  struct value_type {
+    std::string_view key;
+    size_t value_offset;
+    Type value_type;
+  };
+
+  constexpr ViewIterator() noexcept = default;
+  ViewIterator(const uint8_t *base, size_t bound, size_t node_offset) noexcept;
+
+  ViewIterator &operator++() noexcept;
+
+  const value_type &operator*() const noexcept { return m_current_value; }
+  const value_type *operator->() const noexcept { return &m_current_value; }
+  std::string_view key() const noexcept { return m_current_value.key; }
+
+  bool operator==(const ViewIterator &other) const noexcept {
+    if (m_base != other.m_base)
+      return false;
+    if (!m_base)
+      return true;
+    if (m_depth != other.m_depth)
+      return false;
+    if (m_depth < 0)
+      return m_current_value.value_offset == other.m_current_value.value_offset;
+    return m_stack[m_depth].offset == other.m_stack[other.m_depth].offset &&
+           m_stack[m_depth].key_index == other.m_stack[other.m_depth].key_index;
+  }
+  bool operator!=(const ViewIterator &other) const noexcept {
+    return !(*this == other);
+  }
+
+private:
+  struct Frame {
+    size_t offset = 0;
+    int key_index = 0;
+  };
+
+  const uint8_t *m_base = nullptr;
+  size_t m_bound = 0;
+  Frame m_stack[config::tree_height_max + 1]{};
+  int m_depth = -1;
+  bool m_is_array = false;
+  value_type m_current_value{};
+
+  void find_first() noexcept;
+  void find_next() noexcept;
+};
+
 // Lightweight, non-owning, trivially-copyable/destructible read-only view
 // over a raw Lite3 byte buffer. Ideal for zero-overhead cold-wrap lookups.
 class BufferView {
@@ -82,6 +133,10 @@ public:
   Type get_type(size_t ofs, const HashedKey &key) const;
   Type get_type_noexcept(size_t ofs, const HashedKey &key) const noexcept;
   Type arr_get_type(size_t ofs, uint32_t index) const;
+
+  ViewIterator begin(size_t ofs = 0) const noexcept;
+  ViewIterator end(size_t ofs = 0) const noexcept;
+  uint32_t arr_size(size_t ofs = 0) const noexcept;
 
 private:
   const uint8_t *m_data = nullptr;

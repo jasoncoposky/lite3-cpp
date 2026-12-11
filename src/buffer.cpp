@@ -2192,4 +2192,22 @@ size_t BufferView::arr_get_arr(size_t ofs, uint32_t index) const {
   return node_ofs;
 }
 
+ViewIterator BufferView::begin(size_t ofs) const noexcept {
+  return ViewIterator(m_data, m_size, ofs);
+}
+
+ViewIterator BufferView::end(size_t) const noexcept { return ViewIterator(); }
+
+uint32_t BufferView::arr_size(size_t ofs) const noexcept {
+  if (m_data == nullptr || m_size < sizeof(PackedNodeLayout) ||
+      ofs > m_size - sizeof(PackedNodeLayout)) {
+    return 0;
+  }
+  NodeView node(reinterpret_cast<const PackedNodeLayout *>(m_data + ofs));
+  if (node.type() != Type::Array) {
+    return 0;
+  }
+  return node.size();
+}
+
 } // namespace lite3cpp

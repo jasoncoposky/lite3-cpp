@@ -1,5 +1,6 @@
 #include "iterator.hpp"
 #include "buffer.hpp"
+#include "buffer_view.hpp"
 #include "exception.hpp"
 #include "observability.hpp"
 #include <chrono>
@@ -183,6 +184,153 @@ void Iterator::find_next() {
   }
 
   m_buffer = nullptr;
+}
+
+ViewIterator::ViewIterator(const uint8_t *base, size_t bound,
+                           size_t node_offset) noexcept
+    : m_base(base), m_bound(bound) {
+  if (m_base == nullptr || m_bound < sizeof(PackedNodeLayout) ||
+      node_offset > m_bound - sizeof(PackedNodeLayout)) {
+    m_base = nullptr;
+    return;
+  }
+  NodeView start_node(
+      reinterpret_cast<const PackedNodeLayout *>(m_base + node_offset));
+  if (start_node.type() != Type::Object && start_node.type() != Type::Array) {
+    m_base = nullptr;
+    return;
+  }
+  m_is_array = (start_node.type() == Type::Array);
+  m_depth = 0;
+  m_stack[0] = {node_offset, 0};
+  find_first();
+  if (m_depth >= 0 && m_base != nullptr) {
+    find_next();
+  }
+}
+
+ViewIterator &ViewIterator::operator++() noexcept {
+  if (m_base != nullptr) [[likely]] {
+    find_next();
+  }
+  return *this;
+}
+
+void ViewIterator::find_first() noexcept {
+  if (m_base == nullptr) [[unlikely]]
+    return;
+  const size_t max_node_ofs = m_bound - sizeof(PackedNodeLayout);
+
+  if (m_depth < 0 || m_stack[m_depth].offset > max_node_ofs) [[unlikely]] {
+    m_base = nullptr;
+    return;
+  }
+
+  const auto *packed = reinterpret_cast<const PackedNodeLayout *>(
+      m_base + m_stack[m_depth].offset);
+
+  while (packed->child_ofs[0] != 0) {
+    if (m_depth >= static_cast<int>(config::tree_height_max)) [[unlikely]] {
+      m_base = nullptr;
+      return;
+    }
+    const size_t child_ofs = packed->child_ofs[0];
+    if (child_ofs > max_node_ofs) [[unlikely]] {
+      m_base = nullptr;
+      return;
+    }
+    m_depth++;
+    m_stack[m_depth] = {child_ofs, 0};
+    packed = reinterpret_cast<const PackedNodeLayout *>(m_base + child_ofs);
+  }
+}
+
+void ViewIterator::find_next() noexcept {
+  const uint8_t *const base = m_base;
+  const size_t bound = m_bound;
+  const size_t max_node_ofs = bound - sizeof(PackedNodeLayout);
+
+  while (m_depth >= 0) {
+    const size_t cur_ofs = m_stack[m_depth].offset;
+    if (cur_ofs > max_node_ofs) [[unlikely]] {
+      m_base = nullptr;
+      return;
+    }
+
+    const auto *packed =
+        reinterpret_cast<const PackedNodeLayout *>(base + cur_ofs);
+    const int kc = static_cast<int>((packed->size_kc & NODE_KEY_COUNT_MASK) >>
+                                    NODE_KEY_COUNT_SHIFT);
+    if (kc > static_cast<int>(config::node_key_count_max)) [[unlikely]] {
+      m_base = nullptr;
+      return;
+    }
+    const int kidx = m_stack[m_depth].key_index;
+
+    if (kidx >= kc) {
+      m_depth--;
+      continue;
+    }
+
+    const size_t kv_offset = packed->kv_ofs[kidx];
+
+    if (m_is_array) {
+      m_current_value.key = {};
+      m_current_value.value_offset = kv_offset;
+    } else {
+      uint32_t key_size = 0;
+      size_t tag_size = 0;
+      if (!decode_key_tag(base, bound, kv_offset, key_size, tag_size))
+          [[unlikely]] {
+        m_base = nullptr;
+        return;
+      }
+      m_current_value.key = std::string_view(
+          reinterpret_cast<const char *>(base + kv_offset + tag_size),
+          key_size - 1);
+      m_current_value.value_offset = kv_offset + tag_size + key_size;
+    }
+
+    if (m_current_value.value_offset >= bound) [[unlikely]] {
+      m_base = nullptr;
+      return;
+    }
+    m_current_value.value_type =
+        static_cast<Type>(base[m_current_value.value_offset]);
+
+    const int next_idx = kidx + 1;
+    m_stack[m_depth].key_index = next_idx;
+    size_t child_ofs = packed->child_ofs[next_idx];
+    if (child_ofs != 0) [[unlikely]] {
+      while (true) {
+        if (m_depth >= static_cast<int>(config::tree_height_max)) [[unlikely]] {
+          m_base = nullptr;
+          return;
+        }
+        if (child_ofs > max_node_ofs) [[unlikely]] {
+          m_base = nullptr;
+          return;
+        }
+        m_depth++;
+        m_stack[m_depth] = {child_ofs, 0};
+        const auto *child_packed =
+            reinterpret_cast<const PackedNodeLayout *>(base + child_ofs);
+        child_ofs = child_packed->child_ofs[0];
+        if (child_ofs == 0) {
+          break;
+        }
+      }
+    } else if (next_idx >= kc) {
+      m_depth--;
+    }
+
+    if (m_current_value.value_type == Type::Invalid) [[unlikely]] {
+      continue;
+    }
+    return;
+  }
+
+  m_base = nullptr;
 }
 
 } // namespace lite3cpp

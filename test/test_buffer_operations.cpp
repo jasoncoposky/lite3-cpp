@@ -1532,5 +1532,112 @@ TEST_F(BufferTest, EraseAndCompactEdgeCasesCoWCollisionsNullAndEmpty) {
   EXPECT_EQ(root_arr.get_type_noexcept(*compacted_elem, "dead"), lite3cpp::Type::Invalid);
 }
 
+TEST_F(BufferTest, BufferViewIteratorTraversesObjectAndArrayAndSkipsTombstones) {
+  static_assert(std::is_trivially_copyable_v<lite3cpp::BufferView>);
+  static_assert(std::is_trivially_destructible_v<lite3cpp::BufferView>);
+  static_assert(sizeof(lite3cpp::BufferView) == 2 * sizeof(void *));
+
+  lite3cpp::Buffer buf;
+  buf.init_object();
+  buf.set_i64(0, "alpha", 1);
+  buf.set_str(0, "beta", "to_erase");
+  buf.set_str(0, "gamma", "keep");
+  size_t arr_ofs = buf.set_arr(0, "nums");
+  for (int64_t i = 0; i < 12; ++i) {
+    buf.arr_append_i64(arr_ofs, i * 10);
+  }
+  size_t empty_obj_ofs = buf.set_obj(0, "empty_obj");
+  size_t empty_arr_ofs = buf.set_arr(0, "empty_arr");
+
+  ASSERT_TRUE(buf.erase(0, "beta"));
+
+  lite3cpp::BufferView view = buf.view();
+
+  // Verify noexcept contracts
+  {
+    auto it = view.begin(0);
+    auto end = view.end(0);
+    static_assert(noexcept(view.begin(0)));
+    static_assert(noexcept(view.end(0)));
+    static_assert(noexcept(view.arr_size(0)));
+    static_assert(noexcept(++it));
+    static_assert(noexcept(*it));
+    static_assert(noexcept(it.operator->()));
+    static_assert(noexcept(it == end));
+    static_assert(noexcept(it != end));
+    (void)it;
+    (void)end;
+  }
+
+  // 1. Object traversal skips erased tombstone key "beta"
+  std::vector<std::string> seen_keys;
+  for (auto it = view.begin(0); it != view.end(0); ++it) {
+    seen_keys.emplace_back(it->key);
+    EXPECT_NE(it->value_type, lite3cpp::Type::Invalid);
+    EXPECT_LT(it->value_offset, view.size());
+  }
+  ASSERT_EQ(seen_keys.size(), 5u);
+  EXPECT_NE(std::find(seen_keys.begin(), seen_keys.end(), "alpha"), seen_keys.end());
+  EXPECT_EQ(std::find(seen_keys.begin(), seen_keys.end(), "beta"), seen_keys.end());
+  EXPECT_NE(std::find(seen_keys.begin(), seen_keys.end(), "gamma"), seen_keys.end());
+  EXPECT_NE(std::find(seen_keys.begin(), seen_keys.end(), "nums"), seen_keys.end());
+  EXPECT_NE(std::find(seen_keys.begin(), seen_keys.end(), "empty_obj"), seen_keys.end());
+  EXPECT_NE(std::find(seen_keys.begin(), seen_keys.end(), "empty_arr"), seen_keys.end());
+
+  // 2. Nested Array: arr_size returns exact count, ViewIterator visits all elements in order
+  EXPECT_EQ(view.arr_size(arr_ofs), 12u);
+  EXPECT_EQ(view.arr_size(0), 0u); // Object root is not an array
+
+  std::vector<int64_t> seen_vals;
+  for (auto it = view.begin(arr_ofs); it != view.end(arr_ofs); ++it) {
+    EXPECT_TRUE(it->key.empty());
+    EXPECT_EQ((*it).value_type, lite3cpp::Type::Int64);
+    int64_t val = 0;
+    ASSERT_LE(it->value_offset + 1 + sizeof(int64_t), view.size());
+    std::memcpy(&val, view.data() + it->value_offset + 1, sizeof(int64_t));
+    seen_vals.push_back(val);
+  }
+  ASSERT_EQ(seen_vals.size(), 12u);
+  for (int64_t i = 0; i < 12; ++i) {
+    EXPECT_EQ(seen_vals[static_cast<size_t>(i)], i * 10);
+  }
+
+  // 3. Empty Object & Empty Array
+  EXPECT_EQ(view.begin(empty_obj_ofs), view.end(empty_obj_ofs));
+  EXPECT_EQ(view.begin(empty_arr_ofs), view.end(empty_arr_ofs));
+  EXPECT_EQ(view.arr_size(empty_arr_ofs), 0u);
+
+  // 4. Invalid / out-of-bounds offset, empty view, truncated view, cyclic corrupt buffer (no throw)
+  EXPECT_EQ(view.begin(view.size()), view.end(view.size()));
+  EXPECT_EQ(view.begin(view.size() + 1024), view.end(view.size() + 1024));
+  EXPECT_EQ(view.arr_size(view.size()), 0u);
+  EXPECT_EQ(view.arr_size(view.size() + 1024), 0u);
+
+  lite3cpp::BufferView empty_view;
+  EXPECT_EQ(empty_view.begin(0), empty_view.end(0));
+  EXPECT_EQ(empty_view.arr_size(0), 0u);
+
+  lite3cpp::BufferView trunc_view(buf.data(), 16);
+  EXPECT_EQ(trunc_view.begin(0), trunc_view.end(0));
+  EXPECT_EQ(trunc_view.arr_size(0), 0u);
+
+  // Cyclic child_ofs in malformed wire buffer terminates cleanly without throwing or hanging
+  std::vector<uint8_t> cyclic(2 * lite3cpp::config::node_size, 0);
+  lite3cpp::MutableNodeView n0(reinterpret_cast<lite3cpp::PackedNodeLayout *>(cyclic.data()));
+  n0.set_gen_type(1, lite3cpp::Type::Object);
+  n0.set_key_count(0);
+  n0.set_child_offset(0, static_cast<uint32_t>(lite3cpp::config::node_size));
+  lite3cpp::MutableNodeView n1(
+      reinterpret_cast<lite3cpp::PackedNodeLayout *>(cyclic.data() + lite3cpp::config::node_size));
+  n1.set_gen_type(1, lite3cpp::Type::Object);
+  n1.set_key_count(0);
+  n1.set_child_offset(0, static_cast<uint32_t>(lite3cpp::config::node_size));
+
+  lite3cpp::BufferView cyclic_view(cyclic.data(), cyclic.size());
+  EXPECT_EQ(cyclic_view.begin(0), cyclic_view.end(0));
+  EXPECT_EQ(cyclic_view.arr_size(0), 0u);
+}
+
+
 
 
