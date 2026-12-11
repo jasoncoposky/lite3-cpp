@@ -672,10 +672,16 @@ int main() {
     yyjson_doc_free(yy_doc64);
 
     std::vector<unsigned char> c_dec_buf(16384);
+    lite3cpp::Buffer cpp_dec_buf;
+    cpp_dec_buf.reserve(16384);
     std::vector<BenchResult> res_dec;
     res_dec.push_back(run_bench("lite3-cpp (from_json)", 5000, TRIALS, [&](size_t) {
       lite3cpp::Buffer b = lite3cpp::lite3_json::from_json_string(json_obj64);
       do_not_optimize(b.data());
+    }));
+    res_dec.push_back(run_bench("lite3-cpp (from_json_into)", 5000, TRIALS, [&](size_t) {
+      lite3cpp::lite3_json::from_json_into(json_obj64, cpp_dec_buf);
+      do_not_optimize(cpp_dec_buf.data());
     }));
     res_dec.push_back(run_bench("lite3 (C lite3_json_dec)", 5000, TRIALS, [&](size_t) {
       size_t out_len = 0;
@@ -1035,6 +1041,17 @@ int main() {
       }
       do_not_optimize(sum);
     }));
+    res_iter.push_back(run_bench("lite3-cpp (ViewIterator)", 5000, TRIALS, [&](size_t) {
+      int64_t sum = 0;
+      const auto bv = cpp_arr.view();
+      const uint8_t* base = bv.data();
+      for (auto it = bv.begin(0), e = bv.end(0); it != e; ++it) {
+        int64_t v = 0;
+        std::memcpy(&v, base + it->value_offset + 1, sizeof(v));
+        sum += v;
+      }
+      do_not_optimize(sum);
+    }));
     res_iter.push_back(run_bench("lite3 (C lite3_iter)", 5000, TRIALS, [&](size_t) {
       int64_t sum = 0;
       lite3_iter iter{};
@@ -1086,6 +1103,24 @@ int main() {
       int64_t acc = 0;
       const uint8_t* base = cpp_obj64.data();
       for (auto it = cpp_obj64.begin(0), e = cpp_obj64.end(0); it != e; ++it) {
+        acc += static_cast<int64_t>(it->key.size());
+        if (it->value_type == lite3cpp::Type::Int64) {
+          int64_t v = 0;
+          std::memcpy(&v, base + it->value_offset + 1, sizeof(v));
+          acc += v;
+        } else if (it->value_type == lite3cpp::Type::String) {
+          uint32_t slen = 0;
+          std::memcpy(&slen, base + it->value_offset + 1, sizeof(slen));
+          acc += slen;
+        }
+      }
+      do_not_optimize(acc);
+    }));
+    res.push_back(run_bench("lite3-cpp (ViewIterator)", 20000, TRIALS, [&](size_t) {
+      int64_t acc = 0;
+      const auto bv = cpp_obj64.view();
+      const uint8_t* base = bv.data();
+      for (auto it = bv.begin(0), e = bv.end(0); it != e; ++it) {
         acc += static_cast<int64_t>(it->key.size());
         if (it->value_type == lite3cpp::Type::Int64) {
           int64_t v = 0;

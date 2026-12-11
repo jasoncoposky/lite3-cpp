@@ -210,3 +210,21 @@ TEST(JsonTest, FromJsonStringViewNonNullTerminatedSliceAndEmpty) {
   EXPECT_THROW((void)lite3cpp::lite3_json::from_json_string(bad_slice),
                lite3cpp::exception);
 }
+
+
+TEST(JsonTest, FromJsonIntoReusesScratchBuffer) {
+    lite3cpp::Buffer scratch;
+    scratch.reserve(4096);
+    const size_t initial_cap = scratch.capacity();
+
+    lite3cpp::lite3_json::from_json_into(R"({"a":1,"b":"hello"})", scratch);
+    EXPECT_EQ(scratch.try_get_i64(0, "a"), 1);
+    EXPECT_EQ(scratch.try_get_str(0, "b"), "hello");
+    EXPECT_EQ(scratch.capacity(), initial_cap);
+
+    lite3cpp::lite3_json::from_json_into(R"({"x":42,"y":true})", scratch);
+    EXPECT_FALSE(scratch.try_get_i64(0, "a").has_value());
+    EXPECT_EQ(scratch.try_get_i64(0, "x"), 42);
+    EXPECT_EQ(scratch.try_get_bool(0, "y"), true);
+    EXPECT_EQ(scratch.capacity(), initial_cap);
+}

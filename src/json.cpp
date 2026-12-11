@@ -160,7 +160,7 @@ std::string to_json_string(const Buffer &buffer, size_t ofs) {
   return result;
 }
 
-Buffer from_json_string(std::string_view json_str) {
+void from_json_into(std::string_view json_str, Buffer &out) {
   ScopedMetric sm("json_parse");
   lite3cpp::log_if_enabled(lite3cpp::LogLevel::Info, "JSON parse started.",
                            "JsonParse", std::chrono::microseconds(0), 0);
@@ -174,14 +174,19 @@ Buffer from_json_string(std::string_view json_str) {
   std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc_guard(
       doc, &yyjson_doc_free);
   yyjson_val *root = yyjson_doc_get_root(doc);
-  Buffer buffer;
-  // Pre-size buffer using yyjson's exact value count to avoid repeated
-  // reallocations and kernel page faults during B-tree construction.
+  out.clear();
   const size_t val_count = yyjson_doc_get_val_count(doc);
   const size_t est_bytes =
       std::max<size_t>(config::node_size, val_count * 24 + json_str.size());
-  buffer.reserve(est_bytes);
-  from_yyjson_val(root, buffer, 0);
+  if (out.capacity() < est_bytes) {
+    out.reserve(est_bytes);
+  }
+  from_yyjson_val(root, out, 0);
+}
+
+Buffer from_json_string(std::string_view json_str) {
+  Buffer buffer;
+  from_json_into(json_str, buffer);
   return buffer;
 }
 

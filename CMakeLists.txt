@@ -10,7 +10,7 @@ option(LITE3CPP_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehavior
 
 option(LITE3CPP_BUILD_TESTS "Build lite3-cpp tests, examples, and benchmarks" OFF)
 option(LITE3CPP_BUILD_COMPARE_BENCHMARK "Build head-to-head comparison benchmark (lite3 C, FlexBuffers, yyjson)" OFF)
-option(LITE3CPP_DISABLE_OBSERVABILITY "Disable observability features for performance" OFF)
+option(LITE3CPP_DISABLE_OBSERVABILITY "Disable observability features for performance" ON)
 
 add_library(lite3-cpp STATIC
     src/buffer.cpp

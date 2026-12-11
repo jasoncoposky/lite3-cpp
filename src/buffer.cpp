@@ -212,31 +212,39 @@ void Buffer::init_object() { init_structure(Type::Object); }
 
 void Buffer::init_array() { init_structure(Type::Array); }
 
+static inline size_t align_pad_pow2(size_t ofs, size_t alignment) noexcept {
+  const size_t mask = alignment - 1;
+  return (alignment - (ofs & mask)) & mask;
+}
+
 // Internal iterative set implementation
 size_t Buffer::set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
                         size_t val_len, const void *val_ptr, Type type,
                         bool is_append, size_t payload_alignment) {
   ScopedMetric sm("set");
   if (payload_alignment == 0 || payload_alignment > 16 ||
-      (payload_alignment & (payload_alignment - 1)) != 0) {
+      (payload_alignment & (payload_alignment - 1)) != 0) [[unlikely]] {
     throw exception("Invalid alignment");
   }
-  if (m_used_size < config::node_size || ofs > m_used_size - config::node_size) {
+  if (m_used_size < config::node_size || ofs > m_used_size - config::node_size) [[unlikely]] {
     throw exception("Invalid offset");
   }
-  if (!is_append && key.size() >= (1u << 30)) {
+  if (!is_append && key.size() >= (1u << 30)) [[unlikely]] {
     throw exception("Key size overflow");
   }
-  if ((type == Type::String || type == Type::Bytes) && val_len > UINT32_MAX) {
+  if ((type == Type::String || type == Type::Bytes) && val_len > UINT32_MAX) [[unlikely]] {
     throw exception("Value size overflow");
   }
 
-  // Only check self-aliasing when a reallocation or CoW materialization occurs.
-  auto ensure_capacity_and_rebase = [&](size_t required_bytes) {
-    if (m_ext_data == nullptr &&
-        required_bytes <= m_data.size() - m_used_size) [[likely]] {
-      return;
-    }
+  // Cold slow-path helper: only invoked when reallocation or CoW materialization
+  // actually occurs, keeping key/val_ptr in registers on the hot path.
+  auto rebase_and_grow = [this](size_t required_bytes, bool is_app,
+                                std::string_view &k_ref, const void *&vp_ref,
+                                size_t vlen)
+#if defined(__GNUC__) || defined(__clang__)
+      __attribute__((noinline, cold))
+#endif
+  {
     auto ptr_in_owned_buffer = [this](const void *p, size_t &out_ofs) noexcept -> bool {
       if (p == nullptr || m_ext_data != nullptr || m_data.empty()) {
         return false;
@@ -252,182 +260,208 @@ size_t Buffer::set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
     };
     size_t key_alias_ofs = 0;
     const bool key_aliases_owned =
-        !is_append && !key.empty() && ptr_in_owned_buffer(key.data(), key_alias_ofs);
+        !is_app && !k_ref.empty() && ptr_in_owned_buffer(k_ref.data(), key_alias_ofs);
     size_t val_alias_ofs = 0;
     const bool val_aliases_owned =
-        (val_len > 0 && val_ptr != nullptr) && ptr_in_owned_buffer(val_ptr, val_alias_ofs);
+        (vlen > 0 && vp_ref != nullptr) && ptr_in_owned_buffer(vp_ref, val_alias_ofs);
 
     ensure_capacity(required_bytes);
 
     if (key_aliases_owned) {
-      key = std::string_view(
+      k_ref = std::string_view(
           reinterpret_cast<const char *>(m_data.data() + key_alias_ofs),
-          key.size());
+          k_ref.size());
     }
     if (val_aliases_owned) {
-      val_ptr = m_data.data() + val_alias_ofs;
+      vp_ref = m_data.data() + val_alias_ofs;
     }
   };
 
   if (m_ext_data != nullptr) [[unlikely]] {
-    ensure_capacity_and_rebase(0);
+    rebase_and_grow(0, is_append, key, val_ptr, val_len);
   }
 
-  size_t key_tag_size = is_append ? 0 : key_tag_byte_count(key.size() + 1);
+  // Bump generation once on root (0) and target container (ofs) for Iterator
+  // invalidation, instead of dirtying gen_type on every internal descent node.
+  {
+    auto *root0 = reinterpret_cast<PackedNodeLayout *>(m_data.data());
+    MutableNodeView rv0(root0);
+    rv0.set_gen_type(rv0.generation() + 1, rv0.type());
+    if (ofs != 0) {
+      auto *target0 = reinterpret_cast<PackedNodeLayout *>(m_data.data() + ofs);
+      MutableNodeView tv0(target0);
+      tv0.set_gen_type(tv0.generation() + 1, tv0.type());
+    }
+  }
+
+  const size_t key_tag_size = is_append ? 0 : key_tag_byte_count(key.size() + 1);
 
   size_t parent_ofs = SIZE_MAX;
+  int i_in_parent = 0;
   size_t node_ofs = ofs;
-
-  // Path stack for ancestor tracking (allows root growth beyond tree_height_max)
-  constexpr int max_path_depth = static_cast<int>(config::tree_height_max) + 4;
-  size_t path[max_path_depth];
-  int path_depth = 0;
+  int depth = 0;
 
   while (true) {
-    if (node_ofs > m_used_size - config::node_size) {
+    if (node_ofs > m_used_size - config::node_size) [[unlikely]] {
       throw exception("Corrupt B-tree node offset");
     }
-    if (path_depth < 0 ||
-        path_depth > static_cast<int>(config::tree_height_max) + 2 ||
-        path_depth >= max_path_depth) {
+    if (depth > static_cast<int>(config::tree_height_max) + 2) [[unlikely]] {
       throw exception("Corrupt B-tree: max height exceeded");
     }
-    path[path_depth++] = node_ofs;
 
-    // Re-acquire pointers
     auto *node_ptr =
         reinterpret_cast<PackedNodeLayout *>(m_data.data() + node_ofs);
     MutableNodeView node(node_ptr);
 
-    node.set_gen_type(node.generation() + 1, node.type());
+    int count = static_cast<int>(node.key_count());
+    int i = 0;
+    int cmp = 1;
+    size_t matched_val_ofs = 0;
 
-    // Check Split
-    if (node.key_count() >= config::node_key_count_max) {
+    // Check Split (single-pass root + normal split, no path[] stack array)
+    if (count >= static_cast<int>(config::node_key_count_max)) [[unlikely]] {
       log_if_enabled(LogLevel::Info, "Node is full, splitting", "set_impl",
                      std::chrono::microseconds(0), 0, "");
       if (m_used_size > SIZE_MAX - config::node_alignment) {
         throw exception("Buffer size overflow");
       }
-      size_t next_aligned = (m_used_size + config::node_alignment - 1) &
-                            ~(config::node_alignment - 1);
-      size_t space_needed = (parent_ofs == SIZE_MAX) ? (2 * config::node_size)
-                                                     : config::node_size;
-      ensure_capacity_and_rebase(space_needed + (next_aligned - m_used_size) +
-                                 128); // +slack
+      const size_t next_aligned = (m_used_size + config::node_alignment - 1) &
+                                  ~(config::node_alignment - 1);
+      const size_t space_needed = (parent_ofs == SIZE_MAX)
+                                      ? (2 * config::node_size)
+                                      : config::node_size;
+      const size_t split_req = space_needed + (next_aligned - m_used_size) + 128;
+      if (split_req > m_data.size() - m_used_size) [[unlikely]] {
+        rebase_and_grow(split_req, is_append, key, val_ptr, val_len);
+      }
 
       if (next_aligned > m_used_size) {
         std::memset(m_data.data() + m_used_size, 0, next_aligned - m_used_size);
       }
       m_used_size = next_aligned;
 
-      // RE-ACQUIRE
       node_ptr = reinterpret_cast<PackedNodeLayout *>(m_data.data() + node_ofs);
       node = MutableNodeView(node_ptr);
-      MutableNodeView parent(nullptr);
-      if (parent_ofs != SIZE_MAX) {
-        parent = MutableNodeView(
-            reinterpret_cast<PackedNodeLayout *>(m_data.data() + parent_ofs));
-      }
 
-      if (parent_ofs == SIZE_MAX) { // Root Split
-        size_t moves_to_ofs = m_used_size;
+      if (parent_ofs == SIZE_MAX) { // Root Split: move old root and fall through to normal split
+        const size_t moves_to_ofs = m_used_size;
         m_used_size += config::node_size;
         std::memcpy(m_data.data() + moves_to_ofs, node_ptr, config::node_size);
 
-        // Reset old root as new parent
-        auto root_type = node.type();
+        const auto root_type = node.type();
+        const uint32_t root_gen = node.generation();
+        const uint32_t root_sz = node.size();
         std::memset(node_ptr, 0, config::node_size);
-        node.set_gen_type(1, root_type);
-        node.set_key_count(0);
-        node.set_child_offset(0, static_cast<uint32_t>(moves_to_ofs));
-        MutableNodeView moved(
-            reinterpret_cast<PackedNodeLayout *>(m_data.data() + moves_to_ofs));
-        node.set_size_kc(moved.size(), 0);
+        node.set_gen_type(root_gen, root_type);
+        node.set_size_kc(root_sz, 0);
+        node_ptr->child_ofs[0] = static_cast<uint32_t>(moves_to_ofs);
 
         parent_ofs = node_ofs;
+        i_in_parent = 0;
         node_ofs = moves_to_ofs;
-        // Keep parent_ofs at path[path_depth - 1]; next iteration pushes moves_to_ofs
-        path[path_depth - 1] = parent_ofs;
-        continue;
+        node_ptr = reinterpret_cast<PackedNodeLayout *>(m_data.data() + node_ofs);
+        node = MutableNodeView(node_ptr);
+        ++depth;
       }
 
-      // Normal Split
-      int i_in_parent = -1;
-      for (int k = 0; k <= static_cast<int>(parent.key_count()); ++k) {
-        if (parent.get_child_offset(k) == node_ofs) {
-          i_in_parent = k;
-          break;
-        }
-      }
-      if (i_in_parent < 0 ||
-          parent.key_count() >= config::node_key_count_max) {
+      auto *parent_ptr =
+          reinterpret_cast<PackedNodeLayout *>(m_data.data() + parent_ofs);
+      MutableNodeView parent(parent_ptr);
+      const int parent_kc = static_cast<int>(parent.key_count());
+      if (i_in_parent < 0 || i_in_parent > parent_kc ||
+          parent_ptr->child_ofs[i_in_parent] != node_ofs ||
+          parent_kc >= static_cast<int>(config::node_key_count_max)) [[unlikely]] {
         throw exception("Corrupt B-tree parent link");
       }
 
-      size_t sibling_ofs = m_used_size;
+      const size_t sibling_ofs = m_used_size;
       m_used_size += config::node_size;
-      std::memset(m_data.data() + sibling_ofs, 0, config::node_size);
-      MutableNodeView sibling(
-          reinterpret_cast<PackedNodeLayout *>(m_data.data() + sibling_ofs));
-
+      auto *sib_ptr =
+          reinterpret_cast<PackedNodeLayout *>(m_data.data() + sibling_ofs);
+      std::memset(sib_ptr, 0, config::node_size);
+      MutableNodeView sibling(sib_ptr);
       sibling.set_gen_type(node.generation(), node.type());
 
-      int mid = static_cast<int>(config::node_key_count_min);
-      // Move keys [mid+1..end] to sibling
-      int move_count = static_cast<int>(node.key_count()) - (mid + 1);
+      constexpr int mid = static_cast<int>(config::node_key_count_min);
+      const int move_count = count - (mid + 1);
 
-      bool is_leaf = (node.get_child_offset(0) == 0);
+      const bool is_leaf = (node_ptr->child_ofs[0] == 0);
       if (!is_leaf) {
-        sibling.set_child_offset(0, node.get_child_offset(mid + 1));
+        sib_ptr->child_ofs[0] = node_ptr->child_ofs[mid + 1];
       }
       for (int j = 0; j < move_count; ++j) {
-        sibling.set_hash(j, node.get_hash(mid + 1 + j));
-        sibling.set_kv_offset(j, node.get_kv_offset(mid + 1 + j));
+        sib_ptr->hashes[j] = node_ptr->hashes[mid + 1 + j];
+        sib_ptr->kv_ofs[j] = node_ptr->kv_ofs[mid + 1 + j];
         if (!is_leaf) {
-          sibling.set_child_offset(j + 1, node.get_child_offset(mid + 2 + j));
+          sib_ptr->child_ofs[j + 1] = node_ptr->child_ofs[mid + 2 + j];
         }
       }
       sibling.set_size_kc(0, static_cast<uint32_t>(move_count));
 
-      // Insert median into parent
-      for (int j = static_cast<int>(parent.key_count()); j > i_in_parent; j--) {
-        parent.set_hash(j, parent.get_hash(j - 1));
-        parent.set_kv_offset(j, parent.get_kv_offset(j - 1));
-        parent.set_child_offset(j + 1, parent.get_child_offset(j));
+      // Insert median into parent at i_in_parent
+      for (int j = parent_kc; j > i_in_parent; --j) {
+        parent_ptr->hashes[j] = parent_ptr->hashes[j - 1];
+        parent_ptr->kv_ofs[j] = parent_ptr->kv_ofs[j - 1];
+        parent_ptr->child_ofs[j + 1] = parent_ptr->child_ofs[j];
       }
-      parent.set_hash(i_in_parent, node.get_hash(mid));
-      parent.set_kv_offset(i_in_parent, node.get_kv_offset(mid));
-      parent.set_child_offset(i_in_parent + 1,
-                              static_cast<uint32_t>(sibling_ofs));
-      parent.set_size_kc(parent.size(), parent.key_count() + 1);
+      const uint32_t med_hash = node_ptr->hashes[mid];
+      parent_ptr->hashes[i_in_parent] = med_hash;
+      parent_ptr->kv_ofs[i_in_parent] = node_ptr->kv_ofs[mid];
+      parent_ptr->child_ofs[i_in_parent + 1] = static_cast<uint32_t>(sibling_ofs);
+      parent.set_size_kc(parent.size(), static_cast<uint32_t>(parent_kc + 1));
 
       node.set_key_count(static_cast<uint32_t>(mid));
 
-      bool corrupt_med = false;
-      int cmp_med = compare_node_key(m_data.data(), bound_size(), parent,
-                                     i_in_parent, key_hash, key, is_append,
-                                     &corrupt_med);
-      if (corrupt_med) {
-        throw exception("Corrupted key tag in buffer");
-      }
-      if (cmp_med < 0) {
+      if (key_hash > med_hash) {
         node_ofs = sibling_ofs;
-        path_depth--;
-      } else if (cmp_med == 0) {
-        path_depth -= 2;
-        node_ofs = parent_ofs;
-        parent_ofs = (path_depth > 0) ? path[path_depth - 1] : SIZE_MAX;
+        node_ptr = sib_ptr;
+        node = sibling;
+        ++i_in_parent;
+        count = move_count;
+      } else if (key_hash < med_hash) {
+        count = mid;
       } else {
-        path_depth--;
+        // Rare: hash matches median; resolve exact key comparison against parent[i_in_parent]
+        bool corrupt_med = false;
+        int cmp_med = compare_node_key(m_data.data(), bound_size(), parent,
+                                       i_in_parent, key_hash, key, is_append,
+                                       &corrupt_med);
+        if (corrupt_med) {
+          throw exception("Corrupted key tag in buffer");
+        }
+        if (cmp_med < 0) {
+          node_ofs = sibling_ofs;
+          node_ptr = sib_ptr;
+          node = sibling;
+          ++i_in_parent;
+          count = move_count;
+        } else if (cmp_med == 0) {
+          // Key IS the promoted median in parent[i_in_parent] — jump straight to overwrite!
+          node_ofs = parent_ofs;
+          node_ptr = parent_ptr;
+          node = parent;
+          i = i_in_parent;
+          cmp = 0;
+          if (is_append) {
+            matched_val_ofs = parent_ptr->kv_ofs[i_in_parent];
+          } else {
+            uint32_t klen_m = 0;
+            size_t tb_m = 0;
+            const size_t vo_m = parent_ptr->kv_ofs[i_in_parent];
+            if (!decode_key_tag(m_data.data(), bound_size(), vo_m, klen_m, tb_m)) [[unlikely]] {
+              throw exception("Corrupted key tag in buffer");
+            }
+            matched_val_ofs = vo_m + tb_m + klen_m;
+          }
+          goto matched_existing_key;
+        } else {
+          count = mid;
+        }
       }
-      continue; // Restart loop
     }
 
     // Early-exit lower-bound hash search; only decode key tag on hash match
-    const int count = static_cast<int>(node.key_count());
-    int i = find_hash_slot(node_ptr, count, key_hash);
-    int cmp = 1;
-    size_t matched_val_ofs = 0;
+    i = find_hash_slot(node_ptr, count, key_hash);
     if (i < count && node_ptr->hashes[i] == key_hash) {
       if (is_append) {
         cmp = 0;
@@ -465,6 +499,7 @@ size_t Buffer::set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
       }
     }
 
+  matched_existing_key:
     if (cmp == 0) {
       size_t vo = matched_val_ofs;
       if (vo >= bound_size()) [[unlikely]] {
@@ -529,7 +564,7 @@ size_t Buffer::set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
 
       const bool alignment_ok =
           !(type == Type::Bytes && payload_alignment > 1) ||
-          (((vo + 1 + sizeof(uint32_t)) % payload_alignment) == 0);
+          (((vo + 1 + sizeof(uint32_t)) & (payload_alignment - 1)) == 0);
       if (type != Type::Object && type != Type::Array &&
           existing_type != Type::Object && existing_type != Type::Array &&
           existing_type != Type::Invalid &&
@@ -566,15 +601,17 @@ size_t Buffer::set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
         throw exception("Buffer size overflow");
       }
       size_t pad = 0;
-      if (type == Type::Bytes && payload_alignment > 1) {
-        const size_t payload_ofs = m_used_size + klen + 1 + sizeof(uint32_t);
-        pad = (payload_alignment - (payload_ofs % payload_alignment)) %
-              payload_alignment;
+      if (type == Type::Bytes && payload_alignment > 1) [[unlikely]] {
+        pad = align_pad_pow2(m_used_size + klen + 1 + sizeof(uint32_t),
+                             payload_alignment);
       }
       if (pad > SIZE_MAX - (klen + val_total_len)) {
         throw exception("Buffer size overflow");
       }
-      ensure_capacity_and_rebase(pad + klen + val_total_len);
+      const size_t fb_req = pad + klen + val_total_len;
+      if (fb_req > m_data.size() - m_used_size) [[unlikely]] {
+        rebase_and_grow(fb_req, is_append, key, val_ptr, val_len);
+      }
       if (pad > 0) {
         std::memset(m_data.data() + m_used_size, 0, pad);
         m_used_size += pad;
@@ -614,11 +651,17 @@ size_t Buffer::set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
       return m_used_size - val_total_len;
     }
 
-    if (node.get_child_offset(0) != 0 && node.get_child_offset(i) != 0) {
-      parent_ofs = node_ofs;
-      node_ofs = node.get_child_offset(i);
-      continue;
-    } else {
+    if (node_ptr->child_ofs[0] != 0) {
+      const uint32_t next_child = node_ptr->child_ofs[i];
+      if (next_child != 0) [[likely]] {
+        parent_ofs = node_ofs;
+        i_in_parent = i;
+        node_ofs = next_child;
+        ++depth;
+        continue;
+      }
+    }
+    {
       // Insert Leaf
       size_t klen = is_append ? 0 : (key.size() + key_tag_size + 1);
       size_t vlen = 1 + val_len;
@@ -631,15 +674,17 @@ size_t Buffer::set_impl(size_t ofs, std::string_view key, uint32_t key_hash,
         throw exception("Buffer size overflow");
       }
       size_t pad = 0;
-      if (type == Type::Bytes && payload_alignment > 1) {
-        const size_t payload_ofs = m_used_size + klen + 1 + sizeof(uint32_t);
-        pad = (payload_alignment - (payload_ofs % payload_alignment)) %
-              payload_alignment;
+      if (type == Type::Bytes && payload_alignment > 1) [[unlikely]] {
+        pad = align_pad_pow2(m_used_size + klen + 1 + sizeof(uint32_t),
+                             payload_alignment);
       }
       if (pad > SIZE_MAX - (klen + vlen)) {
         throw exception("Buffer size overflow");
       }
-      ensure_capacity_and_rebase(pad + klen + vlen);
+      const size_t leaf_req = pad + klen + vlen;
+      if (leaf_req > m_data.size() - m_used_size) [[unlikely]] {
+        rebase_and_grow(leaf_req, is_append, key, val_ptr, val_len);
+      }
       if (pad > 0) {
         std::memset(m_data.data() + m_used_size, 0, pad);
         m_used_size += pad;
@@ -702,31 +747,26 @@ get_impl_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
     return nullptr;
   }
   const size_t max_node_ofs = data_sz - sizeof(PackedNodeLayout);
+  if (ofs > max_node_ofs) [[unlikely]] {
+    type = Type::Invalid;
+    return nullptr;
+  }
+  {
+    const auto *entry_node =
+        reinterpret_cast<const PackedNodeLayout *>(base + ofs);
+    if (NodeView(entry_node).type() != expected_type) [[unlikely]] {
+      type = Type::Invalid;
+      return nullptr;
+    }
+  }
   size_t node_ofs = ofs;
   size_t depth = 0;
 
   while (true) {
-    if (node_ofs > max_node_ofs) [[unlikely]] {
-      type = Type::Invalid;
-      return nullptr;
-    }
-    if (depth > config::tree_height_max) [[unlikely]] {
-      if (max_height_exceeded != nullptr) {
-        *max_height_exceeded = true;
-      }
-      type = Type::Invalid;
-      return nullptr;
-    }
-
     const auto *packed =
         reinterpret_cast<const PackedNodeLayout *>(base + node_ofs);
-    NodeView node(packed);
-    if (node.type() != expected_type) [[unlikely]] {
-      type = Type::Invalid;
-      return nullptr;
-    }
-
-    const int count = static_cast<int>(node.key_count());
+    const int count = static_cast<int>(
+        (packed->size_kc & NODE_KEY_COUNT_MASK) >> NODE_KEY_COUNT_SHIFT);
     int i = find_hash_slot(packed, count, hash);
     if (i < count && packed->hashes[i] == hash) {
       size_t matched_val_ofs = 0;
@@ -748,6 +788,7 @@ get_impl_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
           matched_val_ofs = vo0 + tb0 + klen0;
           found = true;
         } else {
+          NodeView node(packed);
           bool corrupt_tag = false;
           while (i < count && packed->hashes[i] == hash) {
             int kcmp = compare_key_only(base, data_sz, node, i, key,
@@ -781,10 +822,23 @@ get_impl_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
       }
     }
 
-    if (packed->child_ofs[0] != 0 && packed->child_ofs[i] != 0) {
-      node_ofs = packed->child_ofs[i];
-      ++depth;
-      continue;
+    if (packed->child_ofs[0] != 0) {
+      const uint32_t next_ofs = packed->child_ofs[i];
+      if (next_ofs != 0) [[likely]] {
+        if (next_ofs > max_node_ofs) [[unlikely]] {
+          type = Type::Invalid;
+          return nullptr;
+        }
+        if (++depth > config::tree_height_max) [[unlikely]] {
+          if (max_height_exceeded != nullptr) {
+            *max_height_exceeded = true;
+          }
+          type = Type::Invalid;
+          return nullptr;
+        }
+        node_ofs = next_ofs;
+        continue;
+      }
     }
 
     type = Type::Invalid;
