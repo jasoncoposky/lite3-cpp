@@ -2133,6 +2133,65 @@ Type BufferView::get_type_noexcept(size_t ofs,
   return t;
 }
 
+ViewValue BufferView::try_get_value(size_t ofs,
+                                    const HashedKey &key) const noexcept {
+  ViewValue out;
+  const LookupResult r =
+      lookup_noexcept_t<false>(m_data, m_size, ofs, key.key, key.hash);
+  if (r.type == Type::Invalid) {
+    return out;
+  }
+  switch (r.type) {
+  case Type::Null:
+    out.type = Type::Null;
+    return out;
+  case Type::Bool:
+    if (auto v = decode_bool_noexcept(m_data, m_size, r.ptr, r.type)) {
+      out.type = Type::Bool;
+      out.scalar.b = *v;
+    }
+    return out;
+  case Type::Int64:
+    if (auto v = decode_i64_noexcept(m_data, m_size, r.ptr, r.type)) {
+      out.type = Type::Int64;
+      out.scalar.i64 = *v;
+    }
+    return out;
+  case Type::Float64:
+    if (auto v = decode_f64_noexcept(m_data, m_size, r.ptr, r.type)) {
+      out.type = Type::Float64;
+      out.scalar.f64 = *v;
+    }
+    return out;
+  case Type::String:
+    if (auto v = decode_str_noexcept(m_data, m_size, r.ptr, r.type)) {
+      out.type = Type::String;
+      out.str = *v;
+    }
+    return out;
+  case Type::Bytes:
+    if (auto v = decode_bytes_noexcept(m_data, m_size, r.ptr, r.type)) {
+      out.type = Type::Bytes;
+      out.bytes = *v;
+    }
+    return out;
+  case Type::Object:
+    if (auto v = decode_node_ofs_noexcept(m_data, m_size, r.ptr, r.type, Type::Object)) {
+      out.type = Type::Object;
+      out.scalar.node_ofs = *v;
+    }
+    return out;
+  case Type::Array:
+    if (auto v = decode_node_ofs_noexcept(m_data, m_size, r.ptr, r.type, Type::Array)) {
+      out.type = Type::Array;
+      out.scalar.node_ofs = *v;
+    }
+    return out;
+  default:
+    return out;
+  }
+}
+
 Type BufferView::arr_get_type(size_t ofs, uint32_t index) const {
   Type t = Type::Invalid;
   view_arr_get_throwing(m_data, m_size, ofs, index, t);

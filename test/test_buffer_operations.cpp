@@ -1766,6 +1766,69 @@ TEST_F(BufferTest, AlignedBytesUninitializedAndMutableAccess) {
   }
 }
 
+TEST(BufferViewTest, TryGetValueSingleProbeAllTypes) {
+  using namespace lite3cpp;
+  auto hk = [](std::string_view s) { return HashedKey(s); };
+  Buffer buf(1024);
+  buf.init_object();
+
+  const std::array<std::byte, 4> payload = {
+      std::byte{0xDE}, std::byte{0xAD}, std::byte{0xBE}, std::byte{0xEF}};
+
+  buf.set_null(0, hk("k_null"));
+  buf.set_bool(0, hk("k_bool"), true);
+  buf.set_i64(0, hk("k_i64"), -4200000000LL);
+  buf.set_f64(0, hk("k_f64"), 3.25);
+  buf.set_str(0, hk("k_str"), "hello-lite3");
+  buf.set_bytes(0, hk("k_bytes"), payload);
+  const size_t obj_ofs = buf.set_obj(0, hk("k_obj"));
+  buf.set_i64(obj_ofs, hk("inner"), 7);
+  const size_t arr_ofs = buf.set_arr(0, hk("k_arr"));
+  buf.arr_append_i64(arr_ofs, 99);
+
+  BufferView view = buf.view();
+
+  auto v_missing = view.try_get_value(0, hk("missing"));
+  EXPECT_EQ(v_missing.type, Type::Invalid);
+  EXPECT_FALSE(v_missing.valid());
+
+  auto v_null = view.try_get_value(0, hk("k_null"));
+  EXPECT_EQ(v_null.type, Type::Null);
+  EXPECT_TRUE(v_null.valid());
+
+  auto v_bool = view.try_get_value(0, hk("k_bool"));
+  EXPECT_EQ(v_bool.type, Type::Bool);
+  EXPECT_TRUE(v_bool.scalar.b);
+
+  auto v_i64 = view.try_get_value(0, hk("k_i64"));
+  EXPECT_EQ(v_i64.type, Type::Int64);
+  EXPECT_EQ(v_i64.scalar.i64, -4200000000LL);
+
+  auto v_f64 = view.try_get_value(0, hk("k_f64"));
+  EXPECT_EQ(v_f64.type, Type::Float64);
+  EXPECT_DOUBLE_EQ(v_f64.scalar.f64, 3.25);
+
+  auto v_str = view.try_get_value(0, hk("k_str"));
+  EXPECT_EQ(v_str.type, Type::String);
+  EXPECT_EQ(v_str.str, "hello-lite3");
+
+  auto v_bytes = view.try_get_value(0, hk("k_bytes"));
+  EXPECT_EQ(v_bytes.type, Type::Bytes);
+  ASSERT_EQ(v_bytes.bytes.size(), payload.size());
+  EXPECT_EQ(std::memcmp(v_bytes.bytes.data(), payload.data(), payload.size()), 0);
+
+  auto v_obj = view.try_get_value(0, hk("k_obj"));
+  EXPECT_EQ(v_obj.type, Type::Object);
+  EXPECT_EQ(v_obj.scalar.node_ofs, obj_ofs);
+  auto v_inner = view.try_get_value(v_obj.scalar.node_ofs, hk("inner"));
+  EXPECT_EQ(v_inner.type, Type::Int64);
+  EXPECT_EQ(v_inner.scalar.i64, 7);
+
+  auto v_arr = view.try_get_value(0, hk("k_arr"));
+  EXPECT_EQ(v_arr.type, Type::Array);
+  EXPECT_EQ(v_arr.scalar.node_ofs, arr_ofs);
+}
+
 
 
 

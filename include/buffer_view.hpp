@@ -67,6 +67,20 @@ private:
 
 // Lightweight, non-owning, trivially-copyable/destructible read-only view
 // over a raw Lite3 byte buffer. Ideal for zero-overhead cold-wrap lookups.
+struct ViewValue {
+  Type type = Type::Invalid;
+  union {
+    bool b;
+    int64_t i64;
+    double f64;
+    size_t node_ofs;
+  } scalar{};
+  std::string_view str{};
+  std::span<const std::byte> bytes{};
+
+  constexpr bool valid() const noexcept { return type != Type::Invalid; }
+};
+
 class BufferView {
 public:
   constexpr BufferView() noexcept = default;
@@ -132,6 +146,7 @@ public:
 
   Type get_type(size_t ofs, const HashedKey &key) const;
   Type get_type_noexcept(size_t ofs, const HashedKey &key) const noexcept;
+  ViewValue try_get_value(size_t ofs, const HashedKey &key) const noexcept;
   Type arr_get_type(size_t ofs, uint32_t index) const;
 
   ViewIterator begin(size_t ofs = 0) const noexcept;
