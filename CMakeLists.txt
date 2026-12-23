@@ -11,8 +11,17 @@ option(LITE3CPP_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehavior
 option(LITE3CPP_BUILD_TESTS "Build lite3-cpp tests, examples, and benchmarks" OFF)
 option(LITE3CPP_BUILD_COMPARE_BENCHMARK "Build head-to-head comparison benchmark (lite3 C, FlexBuffers, yyjson)" OFF)
 option(LITE3CPP_DISABLE_OBSERVABILITY "Disable observability features for performance" ON)
-set(LITE3CPP_USE_TELOS "AUTO" CACHE STRING "Link verified Telos static library (AUTO|ON|OFF)")
+set(_morphe_default_use_telos "AUTO")
+if(DEFINED MORPHE_USE_TELOS)
+    set(_morphe_default_use_telos "${MORPHE_USE_TELOS}")
+endif()
+set(LITE3CPP_USE_TELOS "${_morphe_default_use_telos}" CACHE STRING "Link verified Telos static library (AUTO|ON|OFF)")
 set_property(CACHE LITE3CPP_USE_TELOS PROPERTY STRINGS AUTO ON OFF)
+if(DEFINED MORPHE_USE_TELOS AND "${LITE3CPP_USE_TELOS}" STREQUAL "AUTO")
+    set(_lite3_effective_use_telos "${MORPHE_USE_TELOS}")
+else()
+    set(_lite3_effective_use_telos "${LITE3CPP_USE_TELOS}")
+endif()
 
 add_library(lite3-cpp STATIC
     src/buffer.cpp
@@ -28,6 +37,8 @@ add_library(lite3-cpp STATIC
     src/observability.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../yyjson/src/yyjson.c
 )
+add_library(morphe ALIAS lite3-cpp)
+add_library(morphe::morphe ALIAS lite3-cpp)
 
 target_include_directories(lite3-cpp PUBLIC 
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -39,7 +50,7 @@ if(LITE3CPP_DISABLE_OBSERVABILITY)
     target_compile_definitions(lite3-cpp PUBLIC LITE3CPP_DISABLE_OBSERVABILITY)
 endif()
 
-string(TOUPPER "${LITE3CPP_USE_TELOS}" _lite3_telos_mode)
+string(TOUPPER "${_lite3_effective_use_telos}" _lite3_telos_mode)
 set(_lite3_enable_telos FALSE)
 if(_lite3_telos_mode STREQUAL "OFF" OR _lite3_telos_mode STREQUAL "FALSE" OR _lite3_telos_mode STREQUAL "0" OR _lite3_telos_mode STREQUAL "NO")
     set(_lite3_enable_telos FALSE)

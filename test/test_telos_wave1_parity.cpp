@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "morphe/morphe.hpp"
 #include "packed_node_layout.hpp"
 #include "utils/hash.hpp"
 #include "utils/hex.hpp"
@@ -351,6 +352,38 @@ TEST(TelosWave1ParityTest, KeyTagVarintBoundariesAndEdgeCases) {
     EXPECT_NE(r_null_dst.tag, 0);
     EXPECT_EQ(r_null_dst.payload.err, -3);
 #endif
+}
+
+TEST(TelosWave1ParityTest, MorpheNamespaceAliasApi) {
+    using namespace morphe::literals;
+
+    constexpr morphe::HashedKey k_count = "count"_hk;
+    constexpr morphe::HashedKey k_label = morphe::literals::operator""_hk("label", 5);
+    static_assert(k_count.hash == morphe::utils::djb2_hash("count"));
+    static_assert(k_label.hash == morphe::utils::djb2_hash("label"));
+    EXPECT_EQ(morphe::utils::djb2_hash("count"), lite3cpp::utils::djb2_hash("count"));
+
+    const std::array<std::byte, 2> raw = {std::byte{0xde}, std::byte{0xad}};
+    EXPECT_EQ(morphe::utils::hex_encode(raw), "dead");
+
+    morphe::Buffer buf;
+    buf.init_object();
+    buf.set_i64(0, k_count, 42);
+    buf.set_str(0, k_label, "morphe");
+
+    const morphe::BufferView view = buf.view();
+    ASSERT_FALSE(view.empty());
+    EXPECT_EQ(view.try_get_i64(0, k_count), 42);
+    EXPECT_EQ(view.try_get_str(0, k_label), std::string_view("morphe"));
+
+    morphe::Document doc;
+    auto root = doc.root_obj();
+    root["count"] = static_cast<int64_t>(42);
+    root["label"] = "morphe";
+
+    const std::string json_str = morphe::json::to_json_string(doc.buffer());
+    EXPECT_NE(json_str.find("\"count\":42"), std::string::npos);
+    EXPECT_NE(json_str.find("\"label\":\"morphe\""), std::string::npos);
 }
 
 } // namespace

@@ -1,11 +1,45 @@
-# lite3-cpp (formerly lite3++)
-![lite3-cpp logo](assets/lite3_cpp_logo.jpg)
-A C++ port of the [lite3.io](https://lite3.io/) zero copy serialization library.
+# Morphe (formerly lite3-cpp)
+![Morphe logo](assets/lite3_cpp_logo.jpg)
+A Telos-verified, zero-copy C++20 B-tree serialization library (evolution of the [lite3.io](https://lite3.io/) format).
 
 ## Features
+*   **Z3-Verified Telos Core (`telos/`, Waves 1–4)**: `main` runs on **8 formally verified Telos modules** (`lite3_hash`, `lite3_hex`, `lite3_key_tag`, `lite3_node_layout`, `lite3_btree_read`, `lite3_node_write`, `lite3_btree_write`, `lite3_iter`) with **1,801 Z3 verification conditions (VCs)** and **33/33 path-complete tests**, backed by an automatic C++ fallback (`LITE3CPP_USE_TELOS=OFF`, legacy C++ archived on branch `cpp`).
+*   **Zero-Breakage Morphe C++20 & CMake API**: Include `<morphe/morphe.hpp>` (`namespace morphe`, `morphe::Buffer`, `morphe::BufferView`, `morphe::Document`, `morphe::json`, `morphe::utils`, `morphe::literals`) and link `morphe::morphe` or `morphe` in CMake—while preserving 100% backward compatibility with `lite3-cpp` and `lite3cpp::*`.
 *   **Modern C++ API**: Intuitive `Document`, `Value`, `Object`, `Array` proxies (`doc["key"] = 42`), plus compile-time key hashing (`"key"_hk`).
 *   **Zero-Copy**: Operates directly on mutation-friendly B-Tree buffers, with a 16-byte trivially-copyable/destructible `BufferView` (including `noexcept` `ViewIterator`) for zero-overhead read-only hot paths.
 *   **Zero-Parse & In-Place Mutation**: Read/Modify/Write, tombstone `erase()` + `compact()`, aligned binary slabs (`set_bytes_aligned_uninitialized` / `try_get_bytes_mut`), and scratch-reusing `from_json_into()` without deserializing the entire document.
+
+## Ecosystem Architecture
+
+| Component | Legacy / Repo Name | Role in the Stack |
+| :--- | :--- | :--- |
+| **Morphe** | `lite3-cpp` (`morphe::morphe`) | Telos-verified, zero-copy mutable B-tree binary format & C++20 API (`<morphe/morphe.hpp>`) |
+| **MorpheKV** | `L3KV` (`morphekv::engine`) | Persistent geo-distributed key-value store with direct append-only WAL & zero-copy shard scans |
+| **MorpheKVG** | `l3kvg` (`morphekvg::engine`) | Federated sharded property graph mesh with bifurcated native adjacency substrate & SIMD filtering |
+| **Dendron** | `project_dendron` | Zero-allocation active-data compute substrate: AST/bytecode VM, zero-copy lenses, Active Objects & synthesis |
+| **Insight** | `project_insight` | Generalized code indexer, CFG/DFG/SDG static analysis (IFDS/IDE/Concurrency), and C++ → Telos migration bridge |
+| **Lithos** | `project_lithos` | Split-plane data management control plane with Merkle dataset versioning, POSIX/S3/iRODS access & policy sets |
+| **Telos** | `project_telos` | Proof-carrying AST-to-LLVM 18 synthesis compiler & Z3/IFDS/borrow verification engine (zero Clang dependency) |
+| **Prisma** | `project_prisma` | Standalone ESM multi-lens `<prisma-canvas>` Web Component visualizing Lithos, Dendron, Telos & MorpheKVG graphs |
+
+## Quick Usage (Morphe CMake Alias & Umbrella Header)
+
+```cmake
+# Link via the Morphe alias (100% compatible with `lite3-cpp`):
+target_link_libraries(my_app PRIVATE morphe::morphe)
+```
+
+```cpp
+#include <morphe/morphe.hpp>
+
+using namespace morphe::literals;
+
+morphe::Document doc;
+doc.root_obj()["version"] = static_cast<int64_t>(1);
+auto view = doc.buffer().view();
+auto ver = view.try_get_i64(0, "version"_hk);
+std::string json = morphe::json::to_json_string(doc.buffer());
+```
 
 ## Configuration & Performance
 
@@ -15,7 +49,7 @@ High-performance applications can disable the observability subsystem at compile
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `LITE3CPP_USE_TELOS` | `AUTO` | Link the Z3-verified Telos Waves 1–4 static core (`telos/`). `AUTO` enables Telos when `TELOS_ROOT/cmake/TelosMacros.cmake` and the `telos` binary are available (falling back to C++ otherwise); `ON` requires Telos; `OFF` builds pure C++. |
+| `MORPHE_USE_TELOS` / `LITE3CPP_USE_TELOS` | `AUTO` | Link the Z3-verified Telos Waves 1–4 static core (`telos/`, 8 modules, 1,801 VCs). `MORPHE_USE_TELOS` forwards into `LITE3CPP_USE_TELOS` when set. `AUTO` enables Telos when `TELOS_ROOT/cmake/TelosMacros.cmake` and the `telos` binary are available (falling back to C++ otherwise); `ON` requires Telos; `OFF` builds pure C++. |
 | `TELOS_ROOT` | `../../project_telos` | Path to `project_telos` containing `cmake/TelosMacros.cmake` (also respects `$ENV{TELOS_ROOT}`). |
 | `LITE3CPP_DISABLE_OBSERVABILITY` | `ON` | If `ON`, all logging/metrics calls are no-ops. Set to `OFF` to enable. |
 | `LITE3CPP_BUILD_COMPARE_BENCHMARK` | `OFF` | Build the optional 6-library head-to-head comparison benchmark (`benchmark/compare_benchmark.cpp`). |
