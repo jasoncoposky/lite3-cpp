@@ -33,6 +33,10 @@
     {
       "name": "lite3_btree_write",
       "path": "modules/lite3_btree_write.telos"
+    },
+    {
+      "name": "lite3_iter",
+      "path": "modules/lite3_iter.telos"
     }
   ],
   "schema_version": 1,

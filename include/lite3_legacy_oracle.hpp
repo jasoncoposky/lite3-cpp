@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -146,6 +147,24 @@ private:
   std::vector<uint8_t> m_data;
   size_t m_used_size = 0;
 };
+
+// ============================================================================
+// Wave 4: Pure Legacy C++ B-Tree Iterator & JSON Serialization Oracles
+// ============================================================================
+
+struct LegacyIterEntry {
+  std::string_view key;
+  size_t value_offset = 0;
+  Type value_type = Type::Invalid;
+};
+
+bool collect_entries_legacy(const uint8_t *base, size_t bound,
+                            size_t node_offset,
+                            std::vector<LegacyIterEntry> &out,
+                            bool *max_height_exceeded = nullptr) noexcept;
+
+std::string to_json_string_legacy(const uint8_t *base, size_t bound,
+                                  size_t ofs = 0);
 
 } // namespace lite3cpp::legacy
 

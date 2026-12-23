@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
@@ -259,11 +260,16 @@ inline std::optional<uint64_t> read_f64_bits(const uint8_t* base,
 inline std::optional<double> read_f64(const uint8_t* base,
                                       size_t bound,
                                       size_t val_ofs) noexcept {
-    const auto bits = read_f64_bits(base, bound, val_ofs);
-    if (!bits.has_value()) {
+    if ((base == nullptr && bound > 0) || bound > kMaxSliceLen ||
+        val_ofs > kMaxSliceLen) [[unlikely]] {
         return std::nullopt;
     }
-    return std::bit_cast<double>(*bits);
+    const auto res = ::lite3_telos_read_f64(
+        make_slice(base, bound), static_cast<int64_t>(val_ofs));
+    if (res.tag != 0) {
+        return std::nullopt;
+    }
+    return res.payload.ok;
 }
 
 inline std::optional<std::string_view> read_str(const uint8_t* base,
@@ -474,6 +480,120 @@ inline EraseResult erase_key(uint8_t* base,
         return EraseResult{false, res.payload.err, false};
     }
     return EraseResult{res.payload.ok, 0, true};
+}
+
+// ============================================================================
+// Wave 4: Verified B-tree In-Order Iterator
+// ============================================================================
+
+inline constexpr size_t kIterStackFrames = 10;
+inline constexpr size_t kIterStackBytes = kIterStackFrames * 16;
+
+struct IterStep {
+    int32_t status = 0;
+    int32_t new_depth = -1;
+    bool is_array = false;
+    uint32_t node_gen = 0;
+    size_t key_ofs = 0;
+    size_t key_len = 0;
+    size_t val_ofs = 0;
+    uint8_t val_type = 8; // Type::Invalid
+    int32_t err = 0;
+    bool ok = false;
+};
+
+inline void iter_pack_frame(uint8_t* stack_buf,
+                            int depth,
+                            size_t offset,
+                            int key_index) noexcept {
+    const uint64_t o = static_cast<uint64_t>(static_cast<int64_t>(offset));
+    const uint64_t k = static_cast<uint64_t>(static_cast<int64_t>(key_index));
+    const size_t base = static_cast<size_t>(depth) * 16u;
+    for (size_t b = 0; b < 8; ++b) {
+        stack_buf[base + b] = static_cast<uint8_t>((o >> (b * 8u)) & 0xFFu);
+        stack_buf[base + 8u + b] = static_cast<uint8_t>((k >> (b * 8u)) & 0xFFu);
+    }
+}
+
+inline void iter_unpack_frame(const uint8_t* stack_buf,
+                              int depth,
+                              size_t& offset,
+                              int& key_index) noexcept {
+    uint64_t o = 0;
+    uint64_t k = 0;
+    const size_t base = static_cast<size_t>(depth) * 16u;
+    for (size_t b = 0; b < 8; ++b) {
+        o |= static_cast<uint64_t>(stack_buf[base + b]) << (b * 8u);
+        k |= static_cast<uint64_t>(stack_buf[base + 8u + b]) << (b * 8u);
+    }
+    offset = static_cast<size_t>(static_cast<int64_t>(o));
+    key_index = static_cast<int>(static_cast<int64_t>(k));
+}
+
+inline IterStep iter_init(const uint8_t* base,
+                          size_t bound,
+                          size_t node_ofs,
+                          uint8_t* stack_buf,
+                          size_t stack_len = kIterStackBytes) noexcept {
+    if ((base == nullptr && bound > 0) || bound > kMaxSliceLen ||
+        node_ofs > kMaxSliceLen || stack_buf == nullptr ||
+        stack_len < kIterStackBytes || stack_len > kMaxSliceLen) [[unlikely]] {
+        return IterStep{0, -1, false, 0, 0, 0, 0, 8, -1, false};
+    }
+    const auto res = ::lite3_telos_iter_init(
+        make_slice(base, bound),
+        static_cast<int64_t>(node_ofs),
+        make_mut_slice(stack_buf, stack_len));
+    if (res.tag != 0) {
+        return IterStep{0, -1, false, 0, 0, 0, 0, 8, res.payload.err, false};
+    }
+    const auto& s = res.payload.ok;
+    return IterStep{
+        s.status,
+        s.new_depth,
+        s.is_array,
+        s.node_gen,
+        static_cast<size_t>(s.key_ofs),
+        static_cast<size_t>(s.key_len),
+        static_cast<size_t>(s.val_ofs),
+        s.val_type,
+        0,
+        true,
+    };
+}
+
+inline IterStep iter_next(const uint8_t* base,
+                          size_t bound,
+                          bool is_array,
+                          int32_t cur_depth,
+                          uint8_t* stack_buf,
+                          size_t stack_len = kIterStackBytes) noexcept {
+    if ((base == nullptr && bound > 0) || bound > kMaxSliceLen ||
+        stack_buf == nullptr || stack_len < kIterStackBytes ||
+        stack_len > kMaxSliceLen) [[unlikely]] {
+        return IterStep{0, -1, is_array, 0, 0, 0, 0, 8, -1, false};
+    }
+    const auto res = ::lite3_telos_iter_next(
+        make_slice(base, bound),
+        is_array,
+        cur_depth,
+        make_mut_slice(stack_buf, stack_len));
+    if (res.tag != 0) {
+        return IterStep{0, -1, is_array, 0, 0, 0, 0, 8, res.payload.err, false};
+    }
+    const auto& s = res.payload.ok;
+    return IterStep{
+        s.status,
+        s.new_depth,
+        s.is_array,
+        s.node_gen,
+        static_cast<size_t>(s.key_ofs),
+        static_cast<size_t>(s.key_len),
+        static_cast<size_t>(s.val_ofs),
+        s.val_type,
+        0,
+        true,
+    };
 }
 
 } // namespace lite3cpp::telos_shim

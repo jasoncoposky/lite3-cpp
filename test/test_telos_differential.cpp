@@ -1907,4 +1907,503 @@ TEST(TelosDifferentialOracle, Wave3EdgeCasesDepthViewsCollisionsAndCorruptionPar
     }
 }
 
+// ============================================================================
+// Wave 4 Differential Oracle: Verified Iterator, ViewIterator, bitcast f64 & JSON
+// ============================================================================
+
+namespace {
+
+void expect_iter_parity_at(const Buffer& buf, size_t node_ofs, const std::string& ctx) {
+    std::vector<legacy::LegacyIterEntry> leg_entries;
+    bool leg_max_h = false;
+    ASSERT_TRUE(legacy::collect_entries_legacy(buf.data(), buf.size(), node_ofs, leg_entries, &leg_max_h))
+        << ctx;
+    ASSERT_FALSE(leg_max_h) << ctx;
+
+    std::vector<legacy::LegacyIterEntry> buf_entries;
+    for (auto it = buf.begin(node_ofs); it != buf.end(node_ofs); ++it) {
+        buf_entries.push_back({it->key, it->value_offset, it->value_type});
+    }
+
+    const BufferView bv(buf.data(), buf.size());
+    std::vector<legacy::LegacyIterEntry> view_entries;
+    for (auto it = bv.begin(node_ofs); it != bv.end(node_ofs); ++it) {
+        view_entries.push_back({it->key, it->value_offset, it->value_type});
+    }
+
+    ASSERT_EQ(buf_entries.size(), leg_entries.size()) << ctx << " (Buffer::begin vs legacy)";
+    ASSERT_EQ(view_entries.size(), leg_entries.size()) << ctx << " (BufferView::begin vs legacy)";
+    for (size_t i = 0; i < leg_entries.size(); ++i) {
+        EXPECT_EQ(buf_entries[i].key, leg_entries[i].key) << ctx << " idx=" << i;
+        EXPECT_EQ(buf_entries[i].value_offset, leg_entries[i].value_offset) << ctx << " idx=" << i;
+        EXPECT_EQ(buf_entries[i].value_type, leg_entries[i].value_type) << ctx << " idx=" << i;
+        EXPECT_EQ(view_entries[i].key, leg_entries[i].key) << ctx << " view idx=" << i;
+        EXPECT_EQ(view_entries[i].value_offset, leg_entries[i].value_offset) << ctx << " view idx=" << i;
+        EXPECT_EQ(view_entries[i].value_type, leg_entries[i].value_type) << ctx << " view idx=" << i;
+    }
+}
+
+} // namespace
+
+TEST(TelosDifferentialOracle, Wave4IteratorAndViewIteratorParity) {
+    // 1. Empty object & empty array
+    {
+        Buffer empty_obj;
+        empty_obj.init_object();
+        expect_iter_parity_at(empty_obj, 0, "empty object");
+        EXPECT_EQ(empty_obj.begin(0), empty_obj.end(0));
+
+        Buffer empty_arr;
+        empty_arr.init_array();
+        expect_iter_parity_at(empty_arr, 0, "empty array");
+        EXPECT_EQ(empty_arr.begin(0), empty_arr.end(0));
+    }
+
+    // 2. Single-element object & array (verifies equality on last element where m_depth == -1)
+    {
+        Buffer single_obj;
+        single_obj.init_object();
+        single_obj.set_i64(0, "only", 77);
+        expect_iter_parity_at(single_obj, 0, "single object");
+        auto it1 = single_obj.begin(0);
+        auto it2 = single_obj.begin(0);
+        ASSERT_NE(it1, single_obj.end(0));
+        EXPECT_EQ(it1, it2);
+        EXPECT_EQ(it1.key(), "only");
+        ++it1;
+        EXPECT_NE(it1, it2);
+        EXPECT_EQ(it1, single_obj.end(0));
+
+        Buffer single_arr;
+        single_arr.init_array();
+        single_arr.arr_append_str(0, "sole");
+        expect_iter_parity_at(single_arr, 0, "single array");
+        const BufferView bv(single_arr.data(), single_arr.size());
+        auto v1 = bv.begin(0);
+        auto v2 = bv.begin(0);
+        EXPECT_EQ(v1, v2);
+        ++v1;
+        EXPECT_EQ(v1, bv.end(0));
+
+        // Special keys: empty key "", embedded-NUL key, and 2-byte varint 80-byte key
+        Buffer special_obj;
+        special_obj.init_object();
+        const std::string nul_k("a\0b", 3);
+        const std::string long_k(80, 'z');
+        special_obj.set_i64(0, "", 1);
+        special_obj.set_i64(0, nul_k, 2);
+        special_obj.set_i64(0, long_k, 3);
+        expect_iter_parity_at(special_obj, 0, "special keys (empty, embedded-NUL, 2B varint)");
+    }
+
+    // 3. 320-key split object with 20 DJB2 hash collisions and 50 tombstoned/erased keys
+    {
+        Buffer obj(65536);
+        obj.init_object();
+        std::vector<HashedKey> all_keys;
+        std::vector<std::string> key_storage;
+        key_storage.reserve(320);
+
+        // 300 regular keys spanning multiple B-tree levels
+        for (int i = 0; i < 300; ++i) {
+            key_storage.push_back("iter_key_" + std::to_string(i) + "_m" + std::to_string((i * 29) % 89));
+        }
+        // 20 forced same-hash colliding keys spanning splits
+        constexpr uint32_t kColHash = 0xCAFEBABEu;
+        for (int i = 0; i < 20; ++i) {
+            key_storage.push_back("col_iter_" + std::to_string(i));
+        }
+
+        for (size_t i = 0; i < 300; ++i) {
+            HashedKey hk(key_storage[i]);
+            switch (i % 5) {
+                case 0: obj.set_i64(0, hk, static_cast<int64_t>(i) * 13); break;
+                case 1: obj.set_f64(0, hk, static_cast<double>(i) * 0.25); break;
+                case 2: obj.set_str(0, hk, "v_" + std::to_string(i)); break;
+                case 3: obj.set_bool(0, hk, (i % 2) == 0); break;
+                case 4: obj.set_null(0, hk); break;
+            }
+            all_keys.push_back(hk);
+        }
+        for (size_t i = 300; i < 320; ++i) {
+            HashedKey hk(key_storage[i], kColHash);
+            obj.set_i64(0, hk, static_cast<int64_t>(i));
+            all_keys.push_back(hk);
+        }
+
+        // Erase 50 keys (including some colliding keys and boundary keys)
+        for (size_t i = 0; i < 50; ++i) {
+            const size_t victim = (i < 44) ? (i * 6 + 1) : (300 + (i - 44) * 3);
+            ASSERT_TRUE(obj.erase(0, all_keys[victim]));
+        }
+
+        expect_iter_parity_at(obj, 0, "320-key split object with 20 collisions & 50 tombstones");
+
+        // Verify live count == 270
+        size_t live = 0;
+        for (auto it = obj.begin(0); it != obj.end(0); ++it) {
+            ++live;
+        }
+        EXPECT_EQ(live, 270u);
+
+        // Verify Iterator == / != at start, mid, last, and end
+        auto a = obj.begin(0);
+        auto b = obj.begin(0);
+        EXPECT_EQ(a, b);
+        for (size_t step = 0; step < 135; ++step) {
+            ++a;
+            ++b;
+        }
+        EXPECT_EQ(a, b);
+        ++a;
+        EXPECT_NE(a, b);
+        ++b;
+        EXPECT_EQ(a, b);
+        for (size_t step = 136; step < 269; ++step) {
+            ++a;
+            ++b;
+        }
+        EXPECT_EQ(a, b); // both at last element!
+        ++a;
+        EXPECT_EQ(a, obj.end(0));
+        EXPECT_NE(a, b);
+        ++b;
+        EXPECT_EQ(a, b);
+
+        // Verify Buffer::from_view iteration stays is_view() == true
+        Buffer view_buf = Buffer::from_view(obj.data(), obj.size());
+        EXPECT_TRUE(view_buf.is_view());
+        expect_iter_parity_at(view_buf, 0, "from_view 320-key object");
+        EXPECT_TRUE(view_buf.is_view());
+
+        // Verify Iterator invalidation detection after mutation
+        auto inv_it = obj.begin(0);
+        ASSERT_NE(inv_it, obj.end(0));
+        auto inv_it2 = obj.begin(0);
+        EXPECT_EQ(inv_it, inv_it2);
+        obj.set_i64(0, "post_iter_mutation", 999);
+        EXPECT_FALSE(inv_it == inv_it2);
+        EXPECT_THROW((void)*inv_it, exception);
+        EXPECT_THROW((void)++inv_it, exception);
+    }
+
+    // 4. 220-element split array with nested objects & arrays
+    {
+        Buffer arr(65536);
+        arr.init_array();
+        std::vector<size_t> nested_offsets;
+        for (uint32_t i = 0; i < 220; ++i) {
+            if (i % 5 == 0) {
+                const size_t sub_o = arr.arr_append_obj(0);
+                for (int k = 0; k < 10; ++k) {
+                    arr.set_i64(sub_o, "f" + std::to_string(k), static_cast<int64_t>(i * 10 + k));
+                }
+                nested_offsets.push_back(sub_o);
+            } else if (i % 5 == 1) {
+                const size_t sub_a = arr.arr_append_arr(0);
+                for (int k = 0; k < 9; ++k) {
+                    arr.arr_append_i64(sub_a, static_cast<int64_t>(k));
+                }
+                nested_offsets.push_back(sub_a);
+            } else if (i % 5 == 2) {
+                arr.arr_append_str(0, "s_" + std::to_string(i));
+            } else if (i % 5 == 3) {
+                arr.arr_append_f64(0, static_cast<double>(i) * 1.5);
+            } else {
+                arr.arr_append_bool(0, (i % 2) == 0);
+            }
+        }
+        expect_iter_parity_at(arr, 0, "220-element split array");
+        for (size_t idx = 0; idx < nested_offsets.size(); ++idx) {
+            expect_iter_parity_at(arr, nested_offsets[idx],
+                                  "nested sub-container #" + std::to_string(idx));
+        }
+
+        // Verify nested sub-container Iterator invalidation when nested node is mutated
+        const size_t first_sub = nested_offsets[0];
+        auto sub_it = arr.begin(first_sub);
+        ASSERT_NE(sub_it, arr.end(first_sub));
+        arr.set_i64(first_sub, "extra_nested", 123);
+        EXPECT_THROW((void)*sub_it, exception);
+    }
+
+    // 5. Corrupt cyclic B-tree, OOB child, corrupt key tag, and tombstone DAG bomb
+    {
+        // (a) Cyclic B-tree (root -> child1 -> child1 self-cycle on child_ofs[0])
+        std::vector<uint8_t> cyclic(2 * config::node_size, 0);
+        MutableNodeView n0(reinterpret_cast<PackedNodeLayout*>(cyclic.data()));
+        n0.set_gen_type(1, Type::Object);
+        n0.set_child_offset(0, static_cast<uint32_t>(config::node_size));
+        MutableNodeView n1(reinterpret_cast<PackedNodeLayout*>(cyclic.data() + config::node_size));
+        n1.set_gen_type(1, Type::Object);
+        n1.set_child_offset(0, static_cast<uint32_t>(config::node_size));
+
+        Buffer cyc_buf = Buffer::from_view(cyclic.data(), cyclic.size());
+        try {
+            (void)cyc_buf.begin(0);
+            FAIL() << "Expected Iterator on cyclic B-tree to throw";
+        } catch (const exception& e) {
+            EXPECT_STREQ(e.what(), "Corrupt B-tree: max height exceeded");
+        }
+        const BufferView cyc_view(cyclic.data(), cyclic.size());
+        EXPECT_EQ(cyc_view.begin(0), cyc_view.end(0));
+
+        std::vector<legacy::LegacyIterEntry> leg_out;
+        bool leg_max_h = false;
+        EXPECT_FALSE(legacy::collect_entries_legacy(cyclic.data(), cyclic.size(), 0, leg_out, &leg_max_h));
+        EXPECT_TRUE(leg_max_h);
+
+        // (b) Corrupt OOB child pointer
+        std::vector<uint8_t> oob_child(config::node_size, 0);
+        MutableNodeView oob_n(reinterpret_cast<PackedNodeLayout*>(oob_child.data()));
+        oob_n.set_gen_type(1, Type::Object);
+        oob_n.set_child_offset(0, 4096u);
+        Buffer oob_buf = Buffer::from_view(oob_child.data(), oob_child.size());
+        EXPECT_EQ(oob_buf.begin(0), oob_buf.end(0));
+        const BufferView oob_view(oob_child.data(), oob_child.size());
+        EXPECT_EQ(oob_view.begin(0), oob_view.end(0));
+
+        // (c) Corrupt key tag (kv_ofs[0] points past EOF)
+        Buffer bad_tag_src;
+        bad_tag_src.init_object();
+        bad_tag_src.set_i64(0, "k", 1);
+        std::vector<uint8_t> bad_tag(bad_tag_src.data(), bad_tag_src.data() + bad_tag_src.size());
+        reinterpret_cast<PackedNodeLayout*>(bad_tag.data())->kv_ofs[0] =
+            static_cast<uint32_t>(bad_tag.size() + 32u);
+        Buffer bad_tag_buf = Buffer::from_view(bad_tag.data(), bad_tag.size());
+        EXPECT_EQ(bad_tag_buf.begin(0), bad_tag_buf.end(0));
+        const BufferView bad_tag_view(bad_tag.data(), bad_tag.size());
+        EXPECT_EQ(bad_tag_view.begin(0), bad_tag_view.end(0));
+
+        // (d) Adversarial tombstone DAG bomb (8-level DAG where all 8 child pointers point to next level,
+        //     all leaves hold Type::Invalid tombstones -> 8^7 = 2,097,152 paths in a 1 KiB buffer!).
+        //     Bounded step budget in lite3_telos_iter_next terminates in microseconds instead of hanging!
+        constexpr size_t kLevels = 8;
+        std::vector<uint8_t> dag(kLevels * config::node_size + 16, 0);
+        const uint32_t tomb_ofs = static_cast<uint32_t>(kLevels * config::node_size);
+        dag[tomb_ofs] = static_cast<uint8_t>(Type::Invalid);
+        for (size_t lvl = 0; lvl < kLevels; ++lvl) {
+            auto* p = reinterpret_cast<PackedNodeLayout*>(dag.data() + lvl * config::node_size);
+            MutableNodeView nv(p);
+            nv.set_gen_type(1, Type::Array);
+            nv.set_size_kc(7, 7);
+            for (int k = 0; k < 7; ++k) {
+                p->hashes[k] = static_cast<uint32_t>(k);
+                p->kv_ofs[k] = tomb_ofs;
+            }
+            if (lvl + 1 < kLevels) {
+                const uint32_t next_ofs = static_cast<uint32_t>((lvl + 1) * config::node_size);
+                for (int c = 0; c < 8; ++c) {
+                    p->child_ofs[c] = next_ofs;
+                }
+            }
+        }
+        const BufferView dag_view(dag.data(), dag.size());
+        EXPECT_EQ(dag_view.begin(0), dag_view.end(0));
+    }
+}
+
+TEST(TelosDifferentialOracle, Wave4BitcastReadF64AndJsonRoundTripParity) {
+    // 1. Direct lite3_telos_read_f64 (bitcast) & Buffer/BufferView get_f64 / arr_get_f64 bit-exact parity
+    {
+        const std::array<uint64_t, 8> bit_patterns = {
+            0x0000000000000000ULL, // +0.0
+            0x8000000000000000ULL, // -0.0
+            std::bit_cast<uint64_t>(3.141592653589793),
+            std::bit_cast<uint64_t>(std::numeric_limits<double>::infinity()),
+            std::bit_cast<uint64_t>(-std::numeric_limits<double>::infinity()),
+            std::bit_cast<uint64_t>(std::numeric_limits<double>::quiet_NaN()),
+            0x7FF8000012345678ULL, // custom positive payload NaN
+            0xFFF80000CAFEBABEULL, // custom negative payload NaN
+        };
+
+        Buffer tb(4096);
+        legacy::BufferLegacy lb(4096);
+        tb.init_object();
+        lb.init_object();
+        const size_t t_arr = tb.set_arr(0, "f_arr");
+        const size_t l_arr = lb.set_arr(0, "f_arr");
+        ASSERT_EQ(t_arr, l_arr);
+
+        for (size_t i = 0; i < bit_patterns.size(); ++i) {
+            const double val = std::bit_cast<double>(bit_patterns[i]);
+            const std::string k = "f_" + std::to_string(i);
+            tb.set_f64(0, k, val);
+            lb.set_f64(0, k, val);
+            tb.arr_append_f64(t_arr, val);
+            lb.arr_append_f64(l_arr, val);
+        }
+
+        const BufferView tv(tb.data(), tb.size());
+        const legacy::BufferViewLegacy lv(lb.data(), lb.size());
+
+        for (size_t i = 0; i < bit_patterns.size(); ++i) {
+            const double expected = std::bit_cast<double>(bit_patterns[i]);
+            const std::string k = "f_" + std::to_string(i);
+            const HashedKey hk(k);
+
+            // Direct C ABI call to lite3_telos_read_f64 (bitcast)
+            const auto hit = telos_shim::find_key(tb.data(), tb.size(), 0, hk.key, hk.hash);
+            ASSERT_TRUE(hit.ok);
+            const auto c_res = ::lite3_telos_read_f64(
+                telos_shim::make_slice(tb.data(), tb.size()),
+                static_cast<int64_t>(hit.val_ofs));
+            ASSERT_EQ(c_res.tag, 0);
+            EXPECT_EQ(std::memcmp(&c_res.payload.ok, &expected, sizeof(double)), 0)
+                << "direct lite3_telos_read_f64 idx=" << i;
+
+            // telos_shim::read_f64
+            const auto s_val = telos_shim::read_f64(tb.data(), tb.size(), hit.val_ofs);
+            ASSERT_TRUE(s_val.has_value());
+            EXPECT_EQ(std::memcmp(&(*s_val), &expected, sizeof(double)), 0) << "shim idx=" << i;
+
+            // Buffer::get_f64, BufferView::get_f64, Buffer::arr_get_f64, BufferView::arr_get_f64
+            const double b_val = tb.get_f64(0, hk);
+            const double v_val = tv.get_f64(0, hk);
+            const double l_val = lv.get_f64(0, hk);
+            EXPECT_EQ(std::memcmp(&b_val, &expected, sizeof(double)), 0) << "Buffer::get_f64 idx=" << i;
+            EXPECT_EQ(std::memcmp(&v_val, &expected, sizeof(double)), 0) << "BufferView::get_f64 idx=" << i;
+            EXPECT_EQ(std::memcmp(&l_val, &expected, sizeof(double)), 0) << "Legacy::get_f64 idx=" << i;
+
+            const double ba_val = tb.arr_get_f64(t_arr, static_cast<uint32_t>(i));
+            const double va_val = tv.arr_get_f64(t_arr, static_cast<uint32_t>(i));
+            const double la_val = lv.arr_get_f64(l_arr, static_cast<uint32_t>(i));
+            EXPECT_EQ(std::memcmp(&ba_val, &expected, sizeof(double)), 0) << "Buffer::arr_get_f64 idx=" << i;
+            EXPECT_EQ(std::memcmp(&va_val, &expected, sizeof(double)), 0) << "BufferView::arr_get_f64 idx=" << i;
+            EXPECT_EQ(std::memcmp(&la_val, &expected, sizeof(double)), 0) << "Legacy::arr_get_f64 idx=" << i;
+        }
+    }
+
+    // 2. Complex JSON serialization & round-trip parity (Telos Buffer vs legacy::BufferLegacy)
+    {
+        Buffer tb(16384);
+        legacy::BufferLegacy lb(16384);
+        tb.init_object();
+        lb.init_object();
+
+        const std::array<std::byte, 6> raw_bytes = {
+            std::byte{0x00}, std::byte{0x0A}, std::byte{0x5F},
+            std::byte{0xAB}, std::byte{0xCD}, std::byte{0xFF},
+        };
+
+        tb.set_null(0, "null_v");
+        lb.set_null(0, "null_v");
+        tb.set_bool(0, "bool_t", true);
+        lb.set_bool(0, "bool_t", true);
+        tb.set_bool(0, "bool_f", false);
+        lb.set_bool(0, "bool_f", false);
+        tb.set_i64(0, "i_min", std::numeric_limits<int64_t>::min());
+        lb.set_i64(0, "i_min", std::numeric_limits<int64_t>::min());
+        tb.set_i64(0, "i_max", std::numeric_limits<int64_t>::max());
+        lb.set_i64(0, "i_max", std::numeric_limits<int64_t>::max());
+        tb.set_f64(0, "f_pi", 3.141592653589793);
+        lb.set_f64(0, "f_pi", 3.141592653589793);
+        tb.set_f64(0, "f_nzero", -0.0);
+        lb.set_f64(0, "f_nzero", -0.0);
+        tb.set_str(0, "s_utf8", "hello \"world\" \n caf\xC3\xA9");
+        lb.set_str(0, "s_utf8", "hello \"world\" \n caf\xC3\xA9");
+        tb.set_bytes(0, "bin", raw_bytes);
+        lb.set_bytes(0, "bin", raw_bytes);
+        tb.set_bytes(0, "bin_empty", {});
+        lb.set_bytes(0, "bin_empty", {});
+
+        // Multi-level splits + tombstones inside root object
+        for (int i = 0; i < 60; ++i) {
+            const std::string k = "bulk_" + std::to_string(i);
+            tb.set_i64(0, k, i * 100);
+            lb.set_i64(0, k, i * 100);
+        }
+        for (int i = 0; i < 60; i += 3) {
+            const std::string k = "bulk_" + std::to_string(i);
+            ASSERT_TRUE(tb.erase(0, k));
+            ASSERT_TRUE(lb.erase(0, k));
+        }
+
+        // Deep nested objects & split arrays
+        const size_t t_nested_o = tb.set_obj(0, "nested");
+        const size_t l_nested_o = lb.set_obj(0, "nested");
+        ASSERT_EQ(t_nested_o, l_nested_o);
+        tb.set_str(t_nested_o, "inner", "ok");
+        lb.set_str(l_nested_o, "inner", "ok");
+        const size_t t_nested_a = tb.set_arr(t_nested_o, "list");
+        const size_t l_nested_a = lb.set_arr(l_nested_o, "list");
+        ASSERT_EQ(t_nested_a, l_nested_a);
+        for (int i = 0; i < 40; ++i) {
+            if (i % 4 == 0) {
+                tb.arr_append_i64(t_nested_a, -i);
+                lb.arr_append_i64(l_nested_a, -i);
+            } else if (i % 4 == 1) {
+                tb.arr_append_str(t_nested_a, "item_" + std::to_string(i));
+                lb.arr_append_str(l_nested_a, "item_" + std::to_string(i));
+            } else if (i % 4 == 2) {
+                tb.arr_append_bytes(t_nested_a, raw_bytes);
+                lb.arr_append_bytes(l_nested_a, raw_bytes);
+            } else {
+                const size_t t_e = tb.arr_append_obj(t_nested_a);
+                const size_t l_e = lb.arr_append_obj(l_nested_a);
+                ASSERT_EQ(t_e, l_e);
+                tb.set_bool(t_e, "flag", (i % 8) == 3);
+                lb.set_bool(l_e, "flag", (i % 8) == 3);
+                tb.set_null(t_e, "nil");
+                lb.set_null(l_e, "nil");
+            }
+        }
+
+        const std::string json_telos = lite3_json::to_json_string(tb, 0);
+        const std::string json_legacy = legacy::to_json_string_legacy(lb.data(), lb.size(), 0);
+        EXPECT_EQ(json_telos, json_legacy);
+
+        // Round-trip from_json_string -> to_json_string matches legacy serializer identically
+        const Buffer rt = lite3_json::from_json_string(json_telos);
+        EXPECT_EQ(lite3_json::to_json_string(rt, 0),
+                  legacy::to_json_string_legacy(rt.data(), rt.size(), 0));
+        EXPECT_EQ(rt.get_str(0, "bin"), "000a5fabcdff");
+        EXPECT_EQ(rt.get_i64(0, "i_min"), std::numeric_limits<int64_t>::min());
+        EXPECT_EQ(rt.get_i64(0, "i_max"), std::numeric_limits<int64_t>::max());
+        EXPECT_EQ(rt.get_type(0, "bulk_0"), Type::Invalid); // tombstone omitted from JSON
+        EXPECT_EQ(rt.get_i64(0, "bulk_1"), 100);
+    }
+
+    // 3. JSON corrupt B-tree exact exception-message parity (Telos vs legacy)
+    {
+        // (a) Corrupt cyclic B-tree -> "Corrupt B-tree: max height exceeded"
+        std::vector<uint8_t> cyclic(2 * config::node_size, 0);
+        MutableNodeView n0(reinterpret_cast<PackedNodeLayout*>(cyclic.data()));
+        n0.set_gen_type(1, Type::Object);
+        n0.set_child_offset(0, static_cast<uint32_t>(config::node_size));
+        MutableNodeView n1(reinterpret_cast<PackedNodeLayout*>(cyclic.data() + config::node_size));
+        n1.set_gen_type(1, Type::Object);
+        n1.set_child_offset(0, static_cast<uint32_t>(config::node_size));
+        Buffer cyc_buf = Buffer::from_view(cyclic.data(), cyclic.size());
+        expect_exception_parity(
+            [&] { return lite3_json::to_json_string(cyc_buf, 0); },
+            [&] { return legacy::to_json_string_legacy(cyclic.data(), cyclic.size(), 0); },
+            "json cyclic B-tree");
+
+        // (b) Corrupt key tag -> "Corrupted key tag in buffer"
+        Buffer bad_src;
+        bad_src.init_object();
+        bad_src.set_i64(0, "k", 1);
+        std::vector<uint8_t> bad_tag(bad_src.data(), bad_src.data() + bad_src.size());
+        reinterpret_cast<PackedNodeLayout*>(bad_tag.data())->kv_ofs[0] =
+            static_cast<uint32_t>(bad_tag.size() + 32u);
+        Buffer bad_tag_buf = Buffer::from_view(bad_tag.data(), bad_tag.size());
+        expect_exception_parity(
+            [&] { return lite3_json::to_json_string(bad_tag_buf, 0); },
+            [&] { return legacy::to_json_string_legacy(bad_tag.data(), bad_tag.size(), 0); },
+            "json corrupt key tag");
+
+        // (c) Corrupt OOB child node -> "Corrupt B-tree node offset"
+        std::vector<uint8_t> oob_child(config::node_size, 0);
+        MutableNodeView oob_n(reinterpret_cast<PackedNodeLayout*>(oob_child.data()));
+        oob_n.set_gen_type(1, Type::Object);
+        oob_n.set_child_offset(0, 4096u);
+        Buffer oob_buf = Buffer::from_view(oob_child.data(), oob_child.size());
+        expect_exception_parity(
+            [&] { return lite3_json::to_json_string(oob_buf, 0); },
+            [&] { return legacy::to_json_string_legacy(oob_child.data(), oob_child.size(), 0); },
+            "json corrupt OOB child node");
+    }
+}
+
 } // namespace

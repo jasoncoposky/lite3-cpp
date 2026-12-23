@@ -382,6 +382,21 @@
           (ret (err u64 i32 (i32 -3)))))
       (ret (ok u64 i32 (call "nl::fn:read_u64_le" (var buf) (add (var val_ofs) (i64 1)))))))
 
+  (fn "fn:lite3_telos_read_f64"
+    (name "lite3_telos_read_f64")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:1794" "sha256:0ed6d2de2db48556bf2d9dc7d0f588b686c69751b0356928761889d996123fb2" "lite3cpp::decode_f64_noexcept")
+    (params (buf (slice u8)) (val_ofs i64))
+    (ret (result f64 i32))
+    (effects read_mem)
+    (body
+      (match (call "fn:lite3_telos_read_f64_bits" (var buf) (var val_ofs))
+        (arm "Ok" bits
+          (ret (ok f64 i32 (bitcast f64 (var bits)))))
+        (arm "Err" e
+          (ret (err f64 i32 (var e)))))))
+
   (fn "fn:lite3_telos_read_str_span"
     (name "lite3_telos_read_str_span")
     (export_c true)

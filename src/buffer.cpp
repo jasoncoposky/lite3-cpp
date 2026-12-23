@@ -1118,6 +1118,25 @@ std::span<std::byte> Buffer::set_bytes_aligned_uninitialized(
           len};
 }
 
+namespace {
+std::optional<bool> decode_bool_noexcept(const uint8_t *base, size_t bound,
+                                         const std::byte *p,
+                                         Type t) noexcept;
+std::optional<int64_t> decode_i64_noexcept(const uint8_t *base, size_t bound,
+                                           const std::byte *p,
+                                           Type t) noexcept;
+std::optional<double> decode_f64_noexcept(const uint8_t *base, size_t bound,
+                                          const std::byte *p,
+                                          Type t) noexcept;
+std::optional<std::string_view> decode_str_noexcept(const uint8_t *base,
+                                                    size_t bound,
+                                                    const std::byte *p,
+                                                    Type t) noexcept;
+std::optional<std::span<const std::byte>>
+decode_bytes_noexcept(const uint8_t *base, size_t bound, const std::byte *p,
+                      Type t) noexcept;
+} // namespace
+
 // Throwing Getters
 int64_t Buffer::get_i64(size_t ofs, const HashedKey& key) const {
   Type t = Type::Invalid;
@@ -1126,54 +1145,40 @@ int64_t Buffer::get_i64(size_t ofs, const HashedKey& key) const {
     return 0;
   if (t != Type::Int64)
     throw exception("Type mismatch");
-  const size_t rem = bound_size() -
-                     static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - data());
-  if (rem < 8)
+  auto v = decode_i64_noexcept(data(), bound_size(), p, t);
+  if (!v)
     throw exception("Corrupt value");
-  int64_t v;
-  std::memcpy(&v, p, 8);
-  return v;
+  return *v;
 }
 double Buffer::get_f64(size_t ofs, const HashedKey& key) const {
   Type t = Type::Invalid;
   auto *p = get_impl(ofs, key.key, key.hash, t);
   if (!p || t != Type::Float64)
     throw exception("Type mismatch or not found");
-  const size_t rem = bound_size() -
-                     static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - data());
-  if (rem < 8)
+  auto v = decode_f64_noexcept(data(), bound_size(), p, t);
+  if (!v)
     throw exception("Corrupt value");
-  double v;
-  std::memcpy(&v, p, 8);
-  return v;
+  return *v;
 }
 bool Buffer::get_bool(size_t ofs, const HashedKey& key) const {
   Type t = Type::Invalid;
   auto *p = get_impl(ofs, key.key, key.hash, t);
   if (!p || t != Type::Bool)
     throw exception("Type mismatch or not found");
-  const size_t rem = bound_size() -
-                     static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - data());
-  if (rem < 1)
+  auto v = decode_bool_noexcept(data(), bound_size(), p, t);
+  if (!v)
     throw exception("Corrupt value");
-  uint8_t raw = 0;
-  std::memcpy(&raw, p, 1);
-  return raw != 0;
+  return *v;
 }
 std::string_view Buffer::get_str(size_t ofs, const HashedKey& key) const {
   Type t = Type::Invalid;
   auto *p = get_impl(ofs, key.key, key.hash, t);
   if (!p || t != Type::String)
     return "";
-  const size_t rem = bound_size() -
-                     static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - data());
-  if (rem < 4)
+  auto v = decode_str_noexcept(data(), bound_size(), p, t);
+  if (!v)
     throw exception("Corrupt string length");
-  uint32_t sz;
-  std::memcpy(&sz, p, 4);
-  if (sz > rem - 4)
-    throw exception("Corrupt string length");
-  return std::string_view(reinterpret_cast<const char *>(p + 4), sz);
+  return *v;
 }
 
 size_t Buffer::set_obj(size_t ofs, const HashedKey& key) {
@@ -1359,6 +1364,8 @@ void compact_copy_value(const uint8_t *base, size_t bound, size_t val_ofs,
     return;
   }
   const size_t rem = bound - (val_ofs + 1);
+  const auto *payload_ptr =
+      reinterpret_cast<const std::byte *>(base + val_ofs + 1);
   switch (t) {
   case Type::Null:
     if (is_array_dst) {
@@ -1368,77 +1375,62 @@ void compact_copy_value(const uint8_t *base, size_t bound, size_t val_ofs,
     }
     break;
   case Type::Bool: {
-    if (rem < 1) {
+    auto v = decode_bool_noexcept(base, bound, payload_ptr, t);
+    if (!v) {
       throw exception("Corrupt value");
     }
-    const bool v = (base[val_ofs + 1] != 0);
     if (is_array_dst) {
-      out.arr_append_bool(dst_ofs, v);
+      out.arr_append_bool(dst_ofs, *v);
     } else {
-      out.set_bool(dst_ofs, key, v);
+      out.set_bool(dst_ofs, key, *v);
     }
     break;
   }
   case Type::Int64: {
-    if (rem < sizeof(int64_t)) {
+    auto v = decode_i64_noexcept(base, bound, payload_ptr, t);
+    if (!v) {
       throw exception("Corrupt value");
     }
-    int64_t v = 0;
-    std::memcpy(&v, base + val_ofs + 1, sizeof(v));
     if (is_array_dst) {
-      out.arr_append_i64(dst_ofs, v);
+      out.arr_append_i64(dst_ofs, *v);
     } else {
-      out.set_i64(dst_ofs, key, v);
+      out.set_i64(dst_ofs, key, *v);
     }
     break;
   }
   case Type::Float64: {
-    if (rem < sizeof(double)) {
+    auto v = decode_f64_noexcept(base, bound, payload_ptr, t);
+    if (!v) {
       throw exception("Corrupt value");
     }
-    double v = 0.0;
-    std::memcpy(&v, base + val_ofs + 1, sizeof(v));
     if (is_array_dst) {
-      out.arr_append_f64(dst_ofs, v);
+      out.arr_append_f64(dst_ofs, *v);
     } else {
-      out.set_f64(dst_ofs, key, v);
+      out.set_f64(dst_ofs, key, *v);
     }
     break;
   }
   case Type::String: {
-    if (rem < sizeof(uint32_t)) {
+    auto sv = decode_str_noexcept(base, bound, payload_ptr, t);
+    if (!sv) {
       throw exception("Corrupt string length");
     }
-    uint32_t sz = 0;
-    std::memcpy(&sz, base + val_ofs + 1, sizeof(sz));
-    if (sz > rem - sizeof(uint32_t)) {
-      throw exception("Corrupt string length");
-    }
-    std::string_view sv(
-        reinterpret_cast<const char *>(base + val_ofs + 1 + sizeof(sz)), sz);
     if (is_array_dst) {
-      out.arr_append_str(dst_ofs, sv);
+      out.arr_append_str(dst_ofs, *sv);
     } else {
-      out.set_str(dst_ofs, key, sv);
+      out.set_str(dst_ofs, key, *sv);
     }
     break;
   }
   case Type::Bytes: {
-    if (rem < sizeof(uint32_t)) {
+    auto sp = decode_bytes_noexcept(base, bound, payload_ptr, t);
+    if (!sp) {
       throw exception("Corrupt bytes length");
     }
-    uint32_t sz = 0;
-    std::memcpy(&sz, base + val_ofs + 1, sizeof(sz));
-    if (sz > rem - sizeof(uint32_t)) {
-      throw exception("Corrupt bytes length");
-    }
-    std::span<const std::byte> sp(
-        reinterpret_cast<const std::byte *>(base + val_ofs + 1 + sizeof(sz)),
-        sz);
     if (is_array_dst) {
-      out.arr_append_bytes(dst_ofs, sp);
+      out.arr_append_bytes(dst_ofs, *sp);
     } else {
-      out.set_bytes(dst_ofs, key, sp);
+      out.set_bytes(dst_ofs, key, *sp);
     }
     break;
   }
@@ -1929,54 +1921,40 @@ int64_t Buffer::arr_get_i64(size_t ofs, uint32_t index) const {
   auto *p = arr_get_impl(ofs, index, t);
   if (!p || t != Type::Int64)
     throw exception("Type mismatch");
-  const size_t rem = bound_size() -
-                     static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - data());
-  if (rem < 8)
+  auto v = decode_i64_noexcept(data(), bound_size(), p, t);
+  if (!v)
     throw exception("Corrupt value");
-  int64_t v;
-  std::memcpy(&v, p, 8);
-  return v;
+  return *v;
 }
 double Buffer::arr_get_f64(size_t ofs, uint32_t index) const {
   Type t = Type::Invalid;
   auto *p = arr_get_impl(ofs, index, t);
   if (!p || t != Type::Float64)
     throw exception("Type mismatch");
-  const size_t rem = bound_size() -
-                     static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - data());
-  if (rem < 8)
+  auto v = decode_f64_noexcept(data(), bound_size(), p, t);
+  if (!v)
     throw exception("Corrupt value");
-  double v;
-  std::memcpy(&v, p, 8);
-  return v;
+  return *v;
 }
 bool Buffer::arr_get_bool(size_t ofs, uint32_t index) const {
   Type t = Type::Invalid;
   auto *p = arr_get_impl(ofs, index, t);
   if (!p || t != Type::Bool)
     throw exception("Type mismatch");
-  const size_t rem = bound_size() -
-                     static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - data());
-  if (rem < 1)
+  auto v = decode_bool_noexcept(data(), bound_size(), p, t);
+  if (!v)
     throw exception("Corrupt value");
-  uint8_t raw = 0;
-  std::memcpy(&raw, p, 1);
-  return raw != 0;
+  return *v;
 }
 std::string_view Buffer::arr_get_str(size_t ofs, uint32_t index) const {
   Type t = Type::Invalid;
   auto *p = arr_get_impl(ofs, index, t);
   if (!p || t != Type::String)
     throw exception("Type mismatch");
-  const size_t rem = bound_size() -
-                     static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - data());
-  if (rem < 4)
+  auto v = decode_str_noexcept(data(), bound_size(), p, t);
+  if (!v)
     throw exception("Corrupt string length");
-  uint32_t sz;
-  std::memcpy(&sz, p, 4);
-  if (sz > rem - 4)
-    throw exception("Corrupt string length");
-  return std::string_view(reinterpret_cast<const char *>(p + 4), sz);
+  return *v;
 }
 std::span<const std::byte> Buffer::arr_get_bytes(size_t ofs,
                                                  uint32_t index) const {
@@ -1984,15 +1962,10 @@ std::span<const std::byte> Buffer::arr_get_bytes(size_t ofs,
   auto *p = arr_get_impl(ofs, index, t);
   if (!p || t != Type::Bytes)
     throw exception("Type mismatch");
-  const size_t rem = bound_size() -
-                     static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - data());
-  if (rem < sizeof(uint32_t))
+  auto v = decode_bytes_noexcept(data(), bound_size(), p, t);
+  if (!v)
     throw exception("Corrupt bytes length");
-  uint32_t sz;
-  std::memcpy(&sz, p, 4);
-  if (sz > rem - sizeof(uint32_t))
-    throw exception("Corrupt bytes length");
-  return {reinterpret_cast<const std::byte *>(p + 4), sz};
+  return *v;
 }
 size_t Buffer::arr_get_obj(size_t ofs, uint32_t index) const {
   Type t = Type::Invalid;
@@ -2060,15 +2033,10 @@ std::span<const std::byte> Buffer::get_bytes(size_t ofs, const HashedKey& key) c
   const std::byte *ptr = get_impl(ofs, key.key, key.hash, type, false);
 
   if (ptr && type == Type::Bytes) {
-    const size_t rem = bound_size() -
-                       static_cast<size_t>(reinterpret_cast<const uint8_t *>(ptr) - data());
-    if (rem < sizeof(uint32_t))
+    auto v = decode_bytes_noexcept(data(), bound_size(), ptr, type);
+    if (!v)
       throw exception("Corrupt bytes length");
-    uint32_t size;
-    std::memcpy(&size, ptr, sizeof(uint32_t));
-    if (size > rem - sizeof(uint32_t))
-      throw exception("Corrupt bytes length");
-    return {reinterpret_cast<const std::byte *>(ptr + sizeof(uint32_t)), size};
+    return *v;
   }
   return {};
 }
@@ -2282,23 +2250,13 @@ std::span<std::byte> Buffer::try_get_bytes_mut(size_t ofs,
   const uint8_t *base = data();
   const size_t bound = bound_size();
   const LookupResult r = lookup_noexcept_t<false>(base, bound, ofs, key.key, key.hash);
-  if (r.ptr == nullptr || r.type != Type::Bytes) {
+  auto v = decode_bytes_noexcept(base, bound, r.ptr, r.type);
+  if (!v) {
     return {};
   }
-  const size_t rem =
-      bound -
-      static_cast<size_t>(reinterpret_cast<const uint8_t *>(r.ptr) - base);
-  if (rem < sizeof(uint32_t)) {
-    return {};
-  }
-  uint32_t sz = 0;
-  std::memcpy(&sz, r.ptr, sizeof(uint32_t));
-  if (sz > rem - sizeof(uint32_t)) {
-    return {};
-  }
-  const size_t payload_ofs =
-      static_cast<size_t>(reinterpret_cast<const uint8_t *>(r.ptr) - base) +
-      sizeof(uint32_t);
+  const size_t payload_ofs = static_cast<size_t>(
+      reinterpret_cast<const uint8_t *>(v->data()) - base);
+  const size_t sz = v->size();
   materialize_if_view();
   return {reinterpret_cast<std::byte *>(m_data.data() + payload_ofs), sz};
 }
