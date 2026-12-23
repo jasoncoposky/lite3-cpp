@@ -26,30 +26,7 @@ static inline int find_hash_slot(const PackedNodeLayout *packed,
   return i;
 }
 
-// Helper for B-tree key-string comparison when hash already matches.
-// Also outputs out_val_ofs (= kv_ofs + tag_bytes + klen) to avoid decoding the
-// key tag a second time on exact match.
-static inline int compare_key_only(const uint8_t *base, size_t data_size,
-                                   const NodeView &node, int idx,
-                                   std::string_view key, size_t &out_val_ofs,
-                                   bool *corrupt_tag = nullptr) noexcept {
-  const size_t vo = node.get_kv_offset(idx);
-  uint32_t klen = 0;
-  size_t tag_bytes = 0;
-  if (!decode_key_tag(base, data_size, vo, klen, tag_bytes)) {
-    if (corrupt_tag != nullptr) {
-      *corrupt_tag = true;
-    }
-    return -1;
-  }
-  out_val_ofs = vo + tag_bytes + klen;
-  const size_t ksz = klen - 1;
-
-  std::string_view existing(
-      reinterpret_cast<const char *>(base + vo + tag_bytes), ksz);
-  return existing.compare(key);
-}
-
+// Pure legacy C++ key comparison (uses legacy::decode_key_tag)
 static inline int compare_key_only_legacy(const uint8_t *base, size_t data_size,
                                           const NodeView &node, int idx,
                                           std::string_view key,
@@ -72,11 +49,11 @@ static inline int compare_key_only_legacy(const uint8_t *base, size_t data_size,
   return existing.compare(key);
 }
 
-// Helper for B-tree comparison (Hash -> Key)
-static int compare_node_key(const uint8_t *base, size_t data_size,
-                            const NodeView &node, int idx, uint32_t hash,
-                            std::string_view key, bool is_arr,
-                            bool *corrupt_tag = nullptr) noexcept {
+// Helper for B-tree comparison (Hash -> Key) in legacy C++ writer
+static int compare_node_key_legacy(const uint8_t *base, size_t data_size,
+                                   const NodeView &node, int idx, uint32_t hash,
+                                   std::string_view key, bool is_arr,
+                                   bool *corrupt_tag = nullptr) noexcept {
   uint32_t nh = node.get_hash(idx);
   if (nh < hash) {
     return -1;
@@ -88,8 +65,8 @@ static int compare_node_key(const uint8_t *base, size_t data_size,
     return 0; // Arrays use unique index as hash
 
   size_t unused_val_ofs = 0;
-  return compare_key_only(base, data_size, node, idx, key, unused_val_ofs,
-                          corrupt_tag);
+  return compare_key_only_legacy(base, data_size, node, idx, key,
+                                 unused_val_ofs, corrupt_tag);
 }
 
 struct ScopedMetric {
@@ -185,7 +162,10 @@ std::vector<uint8_t> Buffer::release() {
   return out;
 }
 
-void Buffer::ensure_capacity(size_t required_bytes) {
+static void ensure_capacity_core(std::vector<uint8_t> &m_data,
+                                 const uint8_t *&m_ext_data,
+                                 size_t &m_used_size,
+                                 size_t required_bytes) {
   if (required_bytes > SIZE_MAX - m_used_size) {
     throw exception("Buffer size overflow");
   }
@@ -222,16 +202,84 @@ void Buffer::ensure_capacity(size_t required_bytes) {
   }
 }
 
-void Buffer::init_structure(Type type) {
+void Buffer::ensure_capacity(size_t required_bytes) {
+  ensure_capacity_core(m_data, m_ext_data, m_used_size, required_bytes);
+}
+
+#ifdef LITE3CPP_USE_TELOS
+[[noreturn]] static void throw_telos_write_error(int32_t err) {
+  switch (err) {
+  case -1:
+    throw exception("Invalid alignment");
+  case -2:
+    throw exception("Invalid offset");
+  case -3:
+    throw exception("Key size overflow");
+  case -4:
+    throw exception("Corrupt B-tree: max height exceeded");
+  case -5:
+    throw exception("Corrupt B-tree node offset");
+  case -6:
+    throw exception("Corrupt B-tree parent link");
+  case -7:
+    throw exception("Corrupted value in buffer");
+  case -8:
+    throw exception("Value size overflow");
+  case -9:
+    throw exception("Buffer size overflow");
+  case -10:
+    throw exception("Corrupted key tag in buffer");
+  case -11:
+    throw exception("Corrupted value offset in buffer");
+  case -12:
+    throw exception("Corrupted value length in buffer");
+  case -13:
+    throw exception("Not an array");
+  default:
+    throw exception("Buffer write error");
+  }
+}
+
+static inline bool ptr_in_vector(const std::vector<uint8_t> &vec,
+                                 const void *p) noexcept {
+  if (p == nullptr || vec.empty()) {
+    return false;
+  }
+  const auto base_addr = reinterpret_cast<std::uintptr_t>(vec.data());
+  const auto end_addr = base_addr + vec.size();
+  const auto p_addr = reinterpret_cast<std::uintptr_t>(p);
+  return p_addr >= base_addr && p_addr < end_addr;
+}
+#endif
+
+static void legacy_init_structure_core(std::vector<uint8_t> &m_data,
+                                       const uint8_t *&m_ext_data,
+                                       size_t &m_used_size, Type type) {
   m_ext_data = nullptr;
   m_used_size = 0;
-  ensure_capacity(config::node_size);
+  ensure_capacity_core(m_data, m_ext_data, m_used_size, config::node_size);
   std::memset(m_data.data(), 0, config::node_size);
 
   MutableNodeView root(reinterpret_cast<PackedNodeLayout *>(m_data.data()));
   root.set_gen_type(1, type);
 
   m_used_size = config::node_size;
+}
+
+void Buffer::init_structure(Type type) {
+#ifdef LITE3CPP_USE_TELOS
+  m_ext_data = nullptr;
+  m_used_size = 0;
+  ensure_capacity(config::node_size);
+  const auto used = telos_shim::init_structure(
+      m_data.data(), m_data.size(), static_cast<uint8_t>(type));
+  if (!used.has_value()) [[unlikely]] {
+    throw exception("Buffer size overflow");
+  }
+  m_used_size = *used;
+#else
+  legacy_init_structure_core(m_data, m_ext_data, m_used_size, type);
+#endif
 }
 
 void Buffer::init_object() { init_structure(Type::Object); }
@@ -251,9 +299,13 @@ pack_set_flags(Type type, bool is_append = false,
          (static_cast<uint32_t>(payload_alignment) << 16);
 }
 
-// Internal iterative set implementation (6 registers, zero stack-arg spills)
-size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
-                        const void *val_ptr, uint32_t type_flags) {
+// Pure legacy C++ iterative set implementation (shared by LITE3CPP_USE_TELOS=OFF
+// and legacy::BufferLegacy differential oracle).
+static size_t legacy_set_impl_core(std::vector<uint8_t> &m_data,
+                                   const uint8_t *&m_ext_data,
+                                   size_t &m_used_size, size_t ofs,
+                                   const HashedKey &hk, size_t val_len,
+                                   const void *val_ptr, uint32_t type_flags) {
   ScopedMetric sm("set");
   std::string_view key = hk.key;
   const uint32_t key_hash = hk.hash;
@@ -274,16 +326,14 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
     throw exception("Value size overflow");
   }
 
-  // Cold slow-path helper: only invoked when reallocation or CoW materialization
-  // actually occurs, keeping key/val_ptr in registers on the hot path.
-  auto rebase_and_grow = [this](size_t required_bytes, bool is_app,
-                                std::string_view &k_ref, const void *&vp_ref,
-                                size_t vlen)
+  auto rebase_and_grow = [&](size_t required_bytes, bool is_app,
+                             std::string_view &k_ref, const void *&vp_ref,
+                             size_t vlen)
 #if defined(__GNUC__) || defined(__clang__)
       __attribute__((noinline, cold))
 #endif
   {
-    auto ptr_in_owned_buffer = [this](const void *p, size_t &out_ofs) noexcept -> bool {
+    auto ptr_in_owned_buffer = [&](const void *p, size_t &out_ofs) noexcept -> bool {
       if (p == nullptr || m_ext_data != nullptr || m_data.empty()) {
         return false;
       }
@@ -303,7 +353,7 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
     const bool val_aliases_owned =
         (vlen > 0 && vp_ref != nullptr) && ptr_in_owned_buffer(vp_ref, val_alias_ofs);
 
-    ensure_capacity(required_bytes);
+    ensure_capacity_core(m_data, m_ext_data, m_used_size, required_bytes);
 
     if (key_aliases_owned) {
       k_ref = std::string_view(
@@ -319,8 +369,6 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
     rebase_and_grow(0, is_append, key, val_ptr, val_len);
   }
 
-  // Bump generation once on root (0) and target container (ofs) for Iterator
-  // invalidation, instead of dirtying gen_type on every internal descent node.
   {
     auto *root0 = reinterpret_cast<PackedNodeLayout *>(m_data.data());
     MutableNodeView rv0(root0);
@@ -332,7 +380,8 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
     }
   }
 
-  const size_t key_tag_size = is_append ? 0 : key_tag_byte_count(key.size() + 1);
+  const size_t key_tag_size =
+      is_append ? 0 : legacy::key_tag_byte_count(key.size() + 1);
 
   size_t parent_ofs = SIZE_MAX;
   int i_in_parent = 0;
@@ -461,9 +510,9 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
       } else {
         // Rare: hash matches median; resolve exact key comparison against parent[i_in_parent]
         bool corrupt_med = false;
-        int cmp_med = compare_node_key(m_data.data(), bound_size(), parent,
-                                       i_in_parent, key_hash, key, is_append,
-                                       &corrupt_med);
+        int cmp_med = compare_node_key_legacy(m_data.data(), m_used_size, parent,
+                                              i_in_parent, key_hash, key, is_append,
+                                              &corrupt_med);
         if (corrupt_med) {
           throw exception("Corrupted key tag in buffer");
         }
@@ -486,7 +535,7 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
             uint32_t klen_m = 0;
             size_t tb_m = 0;
             const size_t vo_m = parent_ptr->kv_ofs[i_in_parent];
-            if (!decode_key_tag(m_data.data(), bound_size(), vo_m, klen_m, tb_m)) [[unlikely]] {
+            if (!legacy::decode_key_tag(m_data.data(), m_used_size, vo_m, klen_m, tb_m)) [[unlikely]] {
               throw exception("Corrupted key tag in buffer");
             }
             matched_val_ofs = vo_m + tb_m + klen_m;
@@ -506,11 +555,11 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
         matched_val_ofs = node.get_kv_offset(i);
       } else {
         const uint8_t *base_ptr = m_data.data();
-        const size_t bsz = bound_size();
+        const size_t bsz = m_used_size;
         const size_t vo0 = node_ptr->kv_ofs[i];
         uint32_t klen0 = 0;
         size_t tb0 = 0;
-        if (!decode_key_tag(base_ptr, bsz, vo0, klen0, tb0)) [[unlikely]] {
+        if (!legacy::decode_key_tag(base_ptr, bsz, vo0, klen0, tb0)) [[unlikely]] {
           throw exception("Corrupted key tag in buffer");
         }
         if (static_cast<size_t>(klen0 - 1) == key.size() &&
@@ -521,8 +570,8 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
         } else {
           bool corrupt_tag = false;
           while (i < count && node_ptr->hashes[i] == key_hash) {
-            int kcmp = compare_key_only(base_ptr, bsz, node, i, key,
-                                        matched_val_ofs, &corrupt_tag);
+            int kcmp = compare_key_only_legacy(base_ptr, bsz, node, i, key,
+                                               matched_val_ofs, &corrupt_tag);
             if (corrupt_tag) {
               throw exception("Corrupted key tag in buffer");
             }
@@ -540,7 +589,7 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
   matched_existing_key:
     if (cmp == 0) {
       size_t vo = matched_val_ofs;
-      if (vo >= bound_size()) [[unlikely]] {
+      if (vo >= m_used_size) [[unlikely]] {
         throw exception("Corrupted value offset in buffer");
       }
 
@@ -548,11 +597,11 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
       Type existing_type = static_cast<Type>(m_data[vo]);
       if (existing_type == type) [[likely]] {
         if ((type == Type::Int64 || type == Type::Float64) &&
-            bound_size() - vo >= 9) [[likely]] {
+            m_used_size - vo >= 9) [[likely]] {
           std::memcpy(m_data.data() + vo + 1, val_ptr, 8);
           return vo;
         }
-        if (type == Type::Bool && bound_size() - vo >= 2) {
+        if (type == Type::Bool && m_used_size - vo >= 2) {
           m_data[vo + 1] = *static_cast<const uint8_t *>(val_ptr);
           return vo;
         }
@@ -575,7 +624,7 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
       size_t existing_total_len = 1; // Type
 
       if (existing_type == Type::String || existing_type == Type::Bytes) {
-        if (bound_size() - vo < 5) {
+        if (m_used_size - vo < 5) {
           throw exception("Corrupted value length in buffer");
         }
         uint32_t raw_vlen = 0;
@@ -596,7 +645,7 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
       }
 
       if (existing_type != Type::Object && existing_type != Type::Array &&
-          existing_total_len > bound_size() - vo) {
+          existing_total_len > m_used_size - vo) {
         throw exception("Corrupted value in buffer");
       }
 
@@ -663,7 +712,7 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
 
       // Write Key
       if (!is_append) {
-        size_t tb = encode_key_tag(m_data.data() + start, key.size());
+        size_t tb = legacy::encode_key_tag(m_data.data() + start, key.size());
         std::memcpy(m_data.data() + start + tb, key.data(), key.size());
         m_data[start + tb + key.size()] = 0; // Null terminator
       }
@@ -735,7 +784,7 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
 
       // Write Key
       if (!is_append) {
-        size_t tb = encode_key_tag(m_data.data() + start, key.size());
+        size_t tb = legacy::encode_key_tag(m_data.data() + start, key.size());
         std::memcpy(m_data.data() + start + tb, key.data(), key.size());
         m_data[start + tb + key.size()] = 0; // Null terminator
       }
@@ -771,6 +820,97 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
       return start + klen;
     }
   }
+}
+
+// Internal iterative set implementation (6 registers, zero stack-arg spills)
+size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
+                        const void *val_ptr, uint32_t type_flags) {
+#ifdef LITE3CPP_USE_TELOS
+  ScopedMetric sm("set");
+  std::string_view key = hk.key;
+  const uint32_t key_hash = hk.hash;
+  const Type type = static_cast<Type>(type_flags & 0xFFu);
+  const bool is_append = (type_flags & (1u << 8)) != 0;
+  const size_t payload_alignment = static_cast<size_t>(type_flags >> 16);
+  if (payload_alignment == 0 || payload_alignment > 16 ||
+      (payload_alignment & (payload_alignment - 1)) != 0) [[unlikely]] {
+    throw exception("Invalid alignment");
+  }
+  if (m_used_size < config::node_size || ofs > m_used_size - config::node_size) [[unlikely]] {
+    throw exception("Invalid offset");
+  }
+  if (!is_append && key.size() >= (1u << 30)) [[unlikely]] {
+    throw exception("Key size overflow");
+  }
+  if ((type == Type::String || type == Type::Bytes) && val_len > UINT32_MAX) [[unlikely]] {
+    throw exception("Value size overflow");
+  }
+
+  if (m_ext_data != nullptr) [[unlikely]] {
+    materialize_if_view();
+  }
+
+  // Copy out any self-aliasing key or payload pointing inside m_data so
+  // Telos's mut_slice<u8> and slice<u8> parameters never alias (noalias safe).
+  std::string key_copy;
+  if (!is_append && !key.empty() && ptr_in_vector(m_data, key.data())) [[unlikely]] {
+    key_copy.assign(key.data(), key.size());
+    key = key_copy;
+  }
+  uint8_t val_stack[64];
+  std::vector<uint8_t> val_heap;
+  if (val_len > 0 && val_ptr != nullptr && ptr_in_vector(m_data, val_ptr)) [[unlikely]] {
+    if (val_len <= sizeof(val_stack)) {
+      std::memcpy(val_stack, val_ptr, val_len);
+      val_ptr = val_stack;
+    } else {
+      val_heap.resize(val_len);
+      std::memcpy(val_heap.data(), val_ptr, val_len);
+      val_ptr = val_heap.data();
+    }
+  }
+
+  bool bump_gen = true;
+  size_t cur_node_ofs = ofs;
+  int64_t cur_parent_ofs = -1;
+  int64_t cur_i_in_parent = 0;
+  int32_t cur_depth = 0;
+  while (true) {
+    const auto res = telos_shim::set_entry(
+        m_data.data(), m_data.size(), m_used_size, ofs, key, key_hash,
+        static_cast<uint8_t>(type), static_cast<const uint8_t *>(val_ptr),
+        val_len, payload_alignment, /*has_payload=*/(val_ptr != nullptr),
+        is_append, bump_gen, cur_node_ofs, cur_parent_ofs, cur_i_in_parent,
+        cur_depth);
+    if (!res.ok) [[unlikely]] {
+      throw_telos_write_error(res.err);
+    }
+    bump_gen = false;
+    if (res.status == 0) {
+      m_used_size = res.new_used_size;
+      return res.val_ofs;
+    }
+    if (res.status == 2) {
+      m_used_size = res.new_used_size;
+      cur_node_ofs = res.val_ofs;
+      cur_parent_ofs = res.resume_parent_ofs;
+      cur_i_in_parent = res.resume_i_in_parent;
+      cur_depth = res.resume_depth;
+      log_if_enabled(LogLevel::Info, "Node is full, splitting", "set_impl",
+                     std::chrono::microseconds(0), 0, "");
+      continue;
+    }
+    if (res.status == 1) {
+      m_used_size = res.new_used_size;
+      ensure_capacity(res.needed_bytes);
+      continue;
+    }
+    throw exception("Buffer write error");
+  }
+#else
+  return legacy_set_impl_core(m_data, m_ext_data, m_used_size, ofs, hk,
+                              val_len, val_ptr, type_flags);
+#endif
 }
 
 struct LookupResult {
@@ -1035,6 +1175,10 @@ std::string_view Buffer::get_str(size_t ofs, const HashedKey& key) const {
 }
 
 size_t Buffer::set_obj(size_t ofs, const HashedKey& key) {
+#ifdef LITE3CPP_USE_TELOS
+  size_t o = set_impl(ofs, key, config::node_size, nullptr, pack_set_flags(Type::Object));
+  return o + 1;
+#else
   size_t o = set_impl(ofs, key, 0, nullptr, pack_set_flags(Type::Object));
   size_t pos = o + 1;
   ensure_capacity(config::node_size); // Ensure space for initialization
@@ -1043,8 +1187,13 @@ size_t Buffer::set_obj(size_t ofs, const HashedKey& key) {
   n.set_gen_type(1, Type::Object);
   m_used_size += config::node_size;
   return pos; // Return Offset of the Node
+#endif
 }
 size_t Buffer::set_arr(size_t ofs, const HashedKey& key) {
+#ifdef LITE3CPP_USE_TELOS
+  size_t o = set_impl(ofs, key, config::node_size, nullptr, pack_set_flags(Type::Array));
+  return o + 1;
+#else
   size_t o = set_impl(ofs, key, 0, nullptr, pack_set_flags(Type::Array));
   size_t pos = o + 1;
   ensure_capacity(config::node_size);
@@ -1053,16 +1202,19 @@ size_t Buffer::set_arr(size_t ofs, const HashedKey& key) {
   n.set_gen_type(1, Type::Array);
   m_used_size += config::node_size;
   return pos;
+#endif
 }
 
-bool Buffer::erase(size_t ofs, const HashedKey &key) {
+static bool legacy_erase_core(std::vector<uint8_t> &m_data,
+                              const uint8_t *&m_ext_data, size_t &m_used_size,
+                              size_t ofs, const HashedKey &key) {
   ScopedMetric sm("erase");
   if (m_used_size < config::node_size || ofs > m_used_size - config::node_size) {
     throw exception("Invalid offset");
   }
 
-  const uint8_t *base = data();
-  const size_t data_sz = bound_size();
+  const uint8_t *base = m_ext_data ? m_ext_data : m_data.data();
+  const size_t data_sz = m_used_size;
   if (base == nullptr) [[unlikely]] {
     return false;
   }
@@ -1093,7 +1245,7 @@ bool Buffer::erase(size_t ofs, const HashedKey &key) {
       const size_t vo0 = packed->kv_ofs[i];
       uint32_t klen0 = 0;
       size_t tb0 = 0;
-      if (!decode_key_tag(base, data_sz, vo0, klen0, tb0)) [[unlikely]] {
+      if (!legacy::decode_key_tag(base, data_sz, vo0, klen0, tb0)) [[unlikely]] {
         return false;
       }
       if (static_cast<size_t>(klen0 - 1) == key.key.size() &&
@@ -1104,8 +1256,8 @@ bool Buffer::erase(size_t ofs, const HashedKey &key) {
       } else {
         bool corrupt_tag = false;
         while (i < count && packed->hashes[i] == key.hash) {
-          int kcmp = compare_key_only(base, data_sz, node, i, key.key,
-                                      matched_val_ofs, &corrupt_tag);
+          int kcmp = compare_key_only_legacy(base, data_sz, node, i, key.key,
+                                             matched_val_ofs, &corrupt_tag);
           if (corrupt_tag) [[unlikely]] {
             return false;
           }
@@ -1121,8 +1273,9 @@ bool Buffer::erase(size_t ofs, const HashedKey &key) {
       if (found) [[likely]] {
         if (matched_val_ofs < data_sz &&
             base[matched_val_ofs] < static_cast<uint8_t>(Type::Invalid)) {
-          if (is_view()) [[unlikely]] {
-            materialize_if_view();
+          if (m_ext_data != nullptr) [[unlikely]] {
+            m_data.assign(m_ext_data, m_ext_data + m_used_size);
+            m_ext_data = nullptr;
           }
           m_data[matched_val_ofs] = static_cast<uint8_t>(Type::Invalid);
           MutableNodeView root_node(
@@ -1148,6 +1301,43 @@ bool Buffer::erase(size_t ofs, const HashedKey &key) {
 
     return false;
   }
+}
+
+bool Buffer::erase(size_t ofs, const HashedKey &key) {
+#ifdef LITE3CPP_USE_TELOS
+  ScopedMetric sm("erase");
+  if (m_used_size < config::node_size || ofs > m_used_size - config::node_size) {
+    throw exception("Invalid offset");
+  }
+  if (is_view()) [[unlikely]] {
+    const auto hit = telos_shim::find_key(m_ext_data, m_used_size, ofs,
+                                          key.key, key.hash);
+    if (!hit.ok) {
+      if (hit.err == -4) {
+        throw exception("Corrupt B-tree: max height exceeded");
+      }
+      return false;
+    }
+    materialize_if_view();
+  }
+  if (m_data.empty()) [[unlikely]] {
+    return false;
+  }
+  std::string_view key_sv = key.key;
+  std::string key_copy;
+  if (!key_sv.empty() && ptr_in_vector(m_data, key_sv.data())) [[unlikely]] {
+    key_copy.assign(key_sv.data(), key_sv.size());
+    key_sv = key_copy;
+  }
+  const auto res = telos_shim::erase_key(
+      m_data.data(), m_data.size(), m_used_size, ofs, key_sv, key.hash);
+  if (!res.ok) [[unlikely]] {
+    throw_telos_write_error(res.err);
+  }
+  return res.erased;
+#else
+  return legacy_erase_core(m_data, m_ext_data, m_used_size, ofs, key);
+#endif
 }
 
 namespace {
@@ -1371,11 +1561,13 @@ void Buffer::compact() {
   *this = std::move(out);
 }
 
-// Dedicated rightmost-descent array append (index == current_size is strictly
-// greater than every existing index in the B-tree: no hash search, no key
-// comparisons, no parent/leaf shifts).
-size_t Buffer::arr_append_impl(size_t ofs, size_t val_len, const void *val_ptr,
-                               Type type) {
+// Pure legacy C++ rightmost-descent array append (shared by LITE3CPP_USE_TELOS=OFF
+// and legacy::BufferLegacy differential oracle).
+static size_t legacy_arr_append_impl_core(std::vector<uint8_t> &m_data,
+                                          const uint8_t *&m_ext_data,
+                                          size_t &m_used_size, size_t ofs,
+                                          size_t val_len, const void *val_ptr,
+                                          Type type) {
   ScopedMetric sm("set");
   if (m_used_size < config::node_size || ofs > m_used_size - config::node_size) [[unlikely]] {
     throw exception("Invalid offset");
@@ -1399,15 +1591,16 @@ size_t Buffer::arr_append_impl(size_t ofs, size_t val_len, const void *val_ptr,
         val_aliases_owned = true;
       }
     }
-    ensure_capacity(required_bytes);
+    ensure_capacity_core(m_data, m_ext_data, m_used_size, required_bytes);
     if (val_aliases_owned) {
       val_ptr = m_data.data() + val_alias_ofs;
     }
   };
 
   {
+    const uint8_t *cur_base = m_ext_data ? m_ext_data : m_data.data();
     const auto *check_root =
-        reinterpret_cast<const PackedNodeLayout *>(data() + ofs);
+        reinterpret_cast<const PackedNodeLayout *>(cur_base + ofs);
     if (NodeView(check_root).type() != Type::Array) [[unlikely]] {
       throw exception("Not an array");
     }
@@ -1571,6 +1764,65 @@ size_t Buffer::arr_append_impl(size_t ofs, size_t val_len, const void *val_ptr,
   }
 }
 
+size_t Buffer::arr_append_impl(size_t ofs, size_t val_len, const void *val_ptr,
+                               Type type) {
+#ifdef LITE3CPP_USE_TELOS
+  ScopedMetric sm("set");
+  if (m_used_size < config::node_size || ofs > m_used_size - config::node_size) [[unlikely]] {
+    throw exception("Invalid offset");
+  }
+  if ((type == Type::String || type == Type::Bytes) && val_len > UINT32_MAX) [[unlikely]] {
+    throw exception("Value size overflow");
+  }
+  {
+    const auto *check_root =
+        reinterpret_cast<const PackedNodeLayout *>(data() + ofs);
+    if (NodeView(check_root).type() != Type::Array) [[unlikely]] {
+      throw exception("Not an array");
+    }
+  }
+  if (m_ext_data != nullptr) [[unlikely]] {
+    materialize_if_view();
+  }
+
+  uint8_t val_stack[64];
+  std::vector<uint8_t> val_heap;
+  if (val_len > 0 && val_ptr != nullptr && ptr_in_vector(m_data, val_ptr)) [[unlikely]] {
+    if (val_len <= sizeof(val_stack)) {
+      std::memcpy(val_stack, val_ptr, val_len);
+      val_ptr = val_stack;
+    } else {
+      val_heap.resize(val_len);
+      std::memcpy(val_heap.data(), val_ptr, val_len);
+      val_ptr = val_heap.data();
+    }
+  }
+
+  while (true) {
+    const auto res = telos_shim::arr_append_entry(
+        m_data.data(), m_data.size(), m_used_size, ofs,
+        static_cast<uint8_t>(type), static_cast<const uint8_t *>(val_ptr),
+        val_len, /*has_payload=*/(val_ptr != nullptr));
+    if (!res.ok) [[unlikely]] {
+      throw_telos_write_error(res.err);
+    }
+    if (res.status == 0) {
+      m_used_size = res.new_used_size;
+      return res.val_ofs;
+    }
+    if (res.status == 1) {
+      m_used_size = res.new_used_size;
+      ensure_capacity(res.needed_bytes);
+      continue;
+    }
+    throw exception("Buffer write error");
+  }
+#else
+  return legacy_arr_append_impl_core(m_data, m_ext_data, m_used_size, ofs,
+                                     val_len, val_ptr, type);
+#endif
+}
+
 void Buffer::arr_append_null(size_t ofs) {
   arr_append_impl(ofs, 0, nullptr, Type::Null);
 }
@@ -1606,6 +1858,10 @@ size_t Buffer::arr_append_obj(size_t ofs) {
   }
   size_t idx = arr_view.size();
   const HashedKey idx_hk({}, static_cast<uint32_t>(idx));
+#ifdef LITE3CPP_USE_TELOS
+  size_t o = set_impl(ofs, idx_hk, config::node_size, nullptr, pack_set_flags(Type::Object, true));
+  size_t pos = o + 1;
+#else
   size_t o = set_impl(ofs, idx_hk, 0, nullptr, pack_set_flags(Type::Object, true));
   size_t pos = o + 1;
 
@@ -1614,6 +1870,7 @@ size_t Buffer::arr_append_obj(size_t ofs) {
   MutableNodeView n(reinterpret_cast<PackedNodeLayout *>(m_data.data() + pos));
   n.set_gen_type(1, Type::Object);
   m_used_size += config::node_size;
+#endif
 
   // Re-acquire in case ensure_capacity resized
   MutableNodeView arr(
@@ -1632,6 +1889,10 @@ size_t Buffer::arr_append_arr(size_t ofs) {
   }
   size_t idx = arr_view.size();
   const HashedKey idx_hk({}, static_cast<uint32_t>(idx));
+#ifdef LITE3CPP_USE_TELOS
+  size_t o = set_impl(ofs, idx_hk, config::node_size, nullptr, pack_set_flags(Type::Array, true));
+  size_t pos = o + 1;
+#else
   size_t o = set_impl(ofs, idx_hk, 0, nullptr, pack_set_flags(Type::Array, true));
   size_t pos = o + 1;
 
@@ -1640,6 +1901,7 @@ size_t Buffer::arr_append_arr(size_t ofs) {
   MutableNodeView n(reinterpret_cast<PackedNodeLayout *>(m_data.data() + pos));
   n.set_gen_type(1, Type::Array);
   m_used_size += config::node_size;
+#endif
 
   MutableNodeView arr(
       reinterpret_cast<PackedNodeLayout *>(m_data.data() + ofs));
@@ -3002,5 +3264,188 @@ ViewIterator BufferView::begin(size_t ofs) const noexcept {
 }
 
 ViewIterator BufferView::end(size_t) const noexcept { return ViewIterator(); }
+
+// ============================================================================
+// Pure Legacy C++ Writer Oracle (lite3cpp::legacy::BufferLegacy)
+// ============================================================================
+
+namespace legacy {
+
+BufferLegacy::BufferLegacy(size_t initial_size) : m_used_size(0) {
+  m_data.resize(initial_size);
+}
+
+BufferLegacy::BufferLegacy(std::vector<uint8_t> raw)
+    : m_data(std::move(raw)), m_used_size(m_data.size()) {}
+
+void BufferLegacy::ensure_capacity(size_t required_bytes) {
+  const uint8_t *no_ext = nullptr;
+  ensure_capacity_core(m_data, no_ext, m_used_size, required_bytes);
+}
+
+void BufferLegacy::init_structure(Type type) {
+  const uint8_t *no_ext = nullptr;
+  legacy_init_structure_core(m_data, no_ext, m_used_size, type);
+}
+
+void BufferLegacy::init_object() { init_structure(Type::Object); }
+void BufferLegacy::init_array() { init_structure(Type::Array); }
+
+size_t BufferLegacy::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
+                              const void *val_ptr, uint32_t type_flags) {
+  const uint8_t *no_ext = nullptr;
+  return legacy_set_impl_core(m_data, no_ext, m_used_size, ofs, hk, val_len,
+                              val_ptr, type_flags);
+}
+
+size_t BufferLegacy::arr_append_impl(size_t ofs, size_t val_len,
+                                     const void *val_ptr, Type type) {
+  const uint8_t *no_ext = nullptr;
+  return legacy_arr_append_impl_core(m_data, no_ext, m_used_size, ofs, val_len,
+                                     val_ptr, type);
+}
+
+void BufferLegacy::set_null(size_t ofs, const HashedKey &key) {
+  set_impl(ofs, key, 0, nullptr, pack_set_flags(Type::Null));
+}
+void BufferLegacy::set_bool(size_t ofs, const HashedKey &key, bool value) {
+  set_impl(ofs, key, sizeof(value), &value, pack_set_flags(Type::Bool));
+}
+void BufferLegacy::set_i64(size_t ofs, const HashedKey &key, int64_t value) {
+  set_impl(ofs, key, sizeof(value), &value, pack_set_flags(Type::Int64));
+}
+void BufferLegacy::set_f64(size_t ofs, const HashedKey &key, double value) {
+  set_impl(ofs, key, sizeof(value), &value, pack_set_flags(Type::Float64));
+}
+void BufferLegacy::set_str(size_t ofs, const HashedKey &key,
+                           std::string_view value) {
+  set_impl(ofs, key, value.size(), value.data(), pack_set_flags(Type::String));
+}
+void BufferLegacy::set_bytes(size_t ofs, const HashedKey &key,
+                             std::span<const std::byte> value) {
+  set_impl(ofs, key, value.size(), value.data(), pack_set_flags(Type::Bytes));
+}
+std::span<std::byte>
+BufferLegacy::set_bytes_uninitialized(size_t ofs, const HashedKey &key,
+                                      size_t len) {
+  size_t vo = set_impl(ofs, key, len, nullptr, pack_set_flags(Type::Bytes));
+  return {reinterpret_cast<std::byte *>(m_data.data() + vo + 1 +
+                                        sizeof(uint32_t)),
+          len};
+}
+std::span<std::byte> BufferLegacy::set_bytes_aligned_uninitialized(
+    size_t ofs, const HashedKey &key, size_t len, size_t alignment) {
+  if (alignment == 0 || alignment > 16 || (alignment & (alignment - 1)) != 0) {
+    throw exception("Invalid alignment");
+  }
+  size_t vo = set_impl(ofs, key, len, nullptr,
+                       pack_set_flags(Type::Bytes, false, alignment));
+  return {reinterpret_cast<std::byte *>(m_data.data() + vo + 1 +
+                                        sizeof(uint32_t)),
+          len};
+}
+size_t BufferLegacy::set_obj(size_t ofs, const HashedKey &key) {
+  size_t o = set_impl(ofs, key, 0, nullptr, pack_set_flags(Type::Object));
+  size_t pos = o + 1;
+  ensure_capacity(config::node_size);
+  std::memset(m_data.data() + pos, 0, config::node_size);
+  MutableNodeView n(reinterpret_cast<PackedNodeLayout *>(m_data.data() + pos));
+  n.set_gen_type(1, Type::Object);
+  m_used_size += config::node_size;
+  return pos;
+}
+size_t BufferLegacy::set_arr(size_t ofs, const HashedKey &key) {
+  size_t o = set_impl(ofs, key, 0, nullptr, pack_set_flags(Type::Array));
+  size_t pos = o + 1;
+  ensure_capacity(config::node_size);
+  std::memset(m_data.data() + pos, 0, config::node_size);
+  MutableNodeView n(reinterpret_cast<PackedNodeLayout *>(m_data.data() + pos));
+  n.set_gen_type(1, Type::Array);
+  m_used_size += config::node_size;
+  return pos;
+}
+
+bool BufferLegacy::erase(size_t ofs, const HashedKey &key) {
+  const uint8_t *no_ext = nullptr;
+  return legacy_erase_core(m_data, no_ext, m_used_size, ofs, key);
+}
+
+void BufferLegacy::arr_append_null(size_t ofs) {
+  arr_append_impl(ofs, 0, nullptr, Type::Null);
+}
+void BufferLegacy::arr_append_bool(size_t ofs, bool v) {
+  arr_append_impl(ofs, sizeof(v), &v, Type::Bool);
+}
+void BufferLegacy::arr_append_i64(size_t ofs, int64_t v) {
+  arr_append_impl(ofs, sizeof(v), &v, Type::Int64);
+}
+void BufferLegacy::arr_append_f64(size_t ofs, double v) {
+  arr_append_impl(ofs, sizeof(v), &v, Type::Float64);
+}
+void BufferLegacy::arr_append_str(size_t ofs, std::string_view v) {
+  arr_append_impl(ofs, v.size(), v.data(), Type::String);
+}
+void BufferLegacy::arr_append_bytes(size_t ofs, std::span<const std::byte> v) {
+  arr_append_impl(ofs, v.size(), v.data(), Type::Bytes);
+}
+std::span<std::byte>
+BufferLegacy::arr_append_bytes_uninitialized(size_t ofs, size_t len) {
+  size_t vo = arr_append_impl(ofs, len, nullptr, Type::Bytes);
+  return {reinterpret_cast<std::byte *>(m_data.data() + vo + 1 +
+                                        sizeof(uint32_t)),
+          len};
+}
+size_t BufferLegacy::arr_append_obj(size_t ofs) {
+  if (m_used_size < config::node_size || ofs > m_used_size - config::node_size) {
+    throw exception("Invalid offset");
+  }
+  NodeView arr_view(reinterpret_cast<const PackedNodeLayout *>(m_data.data() + ofs));
+  if (arr_view.type() != Type::Array) {
+    throw exception("Not an array");
+  }
+  size_t idx = arr_view.size();
+  const HashedKey idx_hk({}, static_cast<uint32_t>(idx));
+  size_t o = set_impl(ofs, idx_hk, 0, nullptr, pack_set_flags(Type::Object, true));
+  size_t pos = o + 1;
+
+  ensure_capacity(config::node_size);
+  std::memset(m_data.data() + pos, 0, config::node_size);
+  MutableNodeView n(reinterpret_cast<PackedNodeLayout *>(m_data.data() + pos));
+  n.set_gen_type(1, Type::Object);
+  m_used_size += config::node_size;
+
+  MutableNodeView arr(
+      reinterpret_cast<PackedNodeLayout *>(m_data.data() + ofs));
+  arr.set_size(static_cast<uint32_t>(idx + 1));
+
+  return pos;
+}
+size_t BufferLegacy::arr_append_arr(size_t ofs) {
+  if (m_used_size < config::node_size || ofs > m_used_size - config::node_size) {
+    throw exception("Invalid offset");
+  }
+  NodeView arr_view(reinterpret_cast<const PackedNodeLayout *>(m_data.data() + ofs));
+  if (arr_view.type() != Type::Array) {
+    throw exception("Not an array");
+  }
+  size_t idx = arr_view.size();
+  const HashedKey idx_hk({}, static_cast<uint32_t>(idx));
+  size_t o = set_impl(ofs, idx_hk, 0, nullptr, pack_set_flags(Type::Array, true));
+  size_t pos = o + 1;
+
+  ensure_capacity(config::node_size);
+  std::memset(m_data.data() + pos, 0, config::node_size);
+  MutableNodeView n(reinterpret_cast<PackedNodeLayout *>(m_data.data() + pos));
+  n.set_gen_type(1, Type::Array);
+  m_used_size += config::node_size;
+
+  MutableNodeView arr(
+      reinterpret_cast<PackedNodeLayout *>(m_data.data() + ofs));
+  arr.set_size(static_cast<uint32_t>(idx + 1));
+
+  return pos;
+}
+
+} // namespace legacy
 
 } // namespace lite3cpp

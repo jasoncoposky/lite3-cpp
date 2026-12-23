@@ -51,11 +51,11 @@
     (body
       (let src_len i64 (slice_len (var src)))
       (let dst_len i64 (slice_len (var dst)))
-      (let max_src i64 (div (var dst_len) (i64 2)))
+      (let max_src i64 (>> (var dst_len) (i64 1)))
       (if (gt (var src_len) (var max_src))
         (then
           (ret (err i64 i32 (i32 -3)))))
-      (let out_len i64 (mul (var src_len) (i64 2)))
+      (let out_len i64 (add (var src_len) (var src_len)))
       (let i i64 (i64 0))
       (while (lt (var i) (var src_len))
         (invariant (and (gte (var i) (i64 0)) (lte (var i) (var src_len))))
@@ -66,7 +66,7 @@
           (let lo u32 (& (var b) (u32 15)))
           (let hi_ch u32 (call "fn:hex_nibble_to_ascii" (var hi)))
           (let lo_ch u32 (call "fn:hex_nibble_to_ascii" (var lo)))
-          (let pos i64 (mul (var i) (i64 2)))
+          (let pos i64 (add (var i) (var i)))
           (slice_set dst (var pos) (cast u8 (var hi_ch)))
           (slice_set dst (add (var pos) (i64 1)) (cast u8 (var lo_ch)))
           (set i (add (var i) (i64 1)))))
@@ -85,10 +85,10 @@
     (body
       (let src_len i64 (slice_len (var src)))
       (let dst_len i64 (slice_len (var dst)))
-      (if (neq (% (var src_len) (i64 2)) (i64 0))
+      (if (neq (& (var src_len) (i64 1)) (i64 0))
         (then
           (ret (err i64 i32 (i32 -1)))))
-      (let out_len i64 (div (var src_len) (i64 2)))
+      (let out_len i64 (>> (var src_len) (i64 1)))
       (if (lt (var dst_len) (var out_len))
         (then
           (ret (err i64 i32 (i32 -3)))))
@@ -97,7 +97,7 @@
         (invariant (and (gte (var i) (i64 0)) (lte (var i) (var out_len))))
         (decreases (sub (var out_len) (var i)))
         (body
-          (let pos i64 (mul (var i) (i64 2)))
+          (let pos i64 (add (var i) (var i)))
           (let c_hi i32 (cast i32 (slice_index (var src) (var pos))))
           (let c_lo i32 (cast i32 (slice_index (var src) (add (var pos) (i64 1)))))
           (let hi i32 (call "fn:hex_char_to_nibble" (var c_hi)))

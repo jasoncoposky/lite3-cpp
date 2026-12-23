@@ -313,6 +313,169 @@ inline std::optional<uint32_t> arr_size(const uint8_t* base,
     return res.payload.ok;
 }
 
+// ============================================================================
+// Wave 3: Verified Writers, B-tree Splits, Array Append & Erase
+// ============================================================================
+
+struct WriteResult {
+    int32_t status = -1;
+    size_t new_used_size = 0;
+    size_t val_ofs = 0;
+    size_t needed_bytes = 0;
+    int64_t resume_parent_ofs = -1;
+    int64_t resume_i_in_parent = 0;
+    int32_t resume_depth = 0;
+    int32_t err = 0;
+    bool ok = false;
+};
+
+struct EraseResult {
+    bool erased = false;
+    int32_t err = 0;
+    bool ok = false;
+};
+
+inline std::optional<size_t> init_structure(uint8_t* base,
+                                            size_t cap,
+                                            uint8_t node_type) noexcept {
+    if ((base == nullptr && cap > 0) || cap > kMaxSliceLen) [[unlikely]] {
+        return std::nullopt;
+    }
+    const auto res = ::lite3_telos_init_structure(
+        make_mut_slice(base, cap), node_type);
+    if (res.tag != 0) {
+        return std::nullopt;
+    }
+    return static_cast<size_t>(res.payload.ok);
+}
+
+inline WriteResult set_entry(uint8_t* base,
+                             size_t cap,
+                             size_t used_size,
+                             size_t root_ofs,
+                             std::string_view key,
+                             uint32_t key_hash,
+                             uint8_t val_type,
+                             const uint8_t* val_ptr,
+                             size_t val_len,
+                             size_t align_bytes,
+                             bool has_payload,
+                             bool is_append,
+                             bool bump_gen,
+                             size_t start_node_ofs,
+                             int64_t start_parent_ofs,
+                             int64_t start_i_in_parent,
+                             int32_t start_depth) noexcept {
+    if ((base == nullptr && cap > 0) || cap > kMaxSliceLen ||
+        used_size > kMaxSliceLen || root_ofs > kMaxSliceLen ||
+        start_node_ofs > kMaxSliceLen ||
+        key.size() > kMaxSliceLen || (!is_append && key.data() == nullptr && !key.empty()) ||
+        val_len > kMaxSliceLen || align_bytes > kMaxSliceLen ||
+        (has_payload && val_ptr == nullptr && val_len > 0)) [[unlikely]] {
+        return WriteResult{-1, used_size, 0, 0, -1, 0, 0, -9, false};
+    }
+    const telos_slice_u8 key_slice =
+        (!is_append && !key.empty()) ? make_slice(key) : telos_slice_u8{nullptr, 0};
+    const telos_slice_u8 val_slice =
+        (has_payload && val_len > 0) ? make_slice(val_ptr, val_len) : telos_slice_u8{nullptr, 0};
+    const auto res = ::lite3_telos_set_entry(
+        make_mut_slice(base, cap),
+        static_cast<int64_t>(used_size),
+        static_cast<int64_t>(root_ofs),
+        key_slice,
+        key_hash,
+        val_type,
+        val_slice,
+        static_cast<int64_t>(val_len),
+        static_cast<int64_t>(align_bytes),
+        has_payload,
+        is_append,
+        bump_gen,
+        static_cast<int64_t>(start_node_ofs),
+        start_parent_ofs,
+        start_i_in_parent,
+        start_depth);
+    if (res.tag != 0) {
+        return WriteResult{-1, used_size, 0, 0, -1, 0, 0, res.payload.err, false};
+    }
+    return WriteResult{
+        res.payload.ok.status,
+        static_cast<size_t>(res.payload.ok.new_used_size),
+        static_cast<size_t>(res.payload.ok.val_ofs),
+        static_cast<size_t>(res.payload.ok.needed_bytes),
+        res.payload.ok.resume_parent_ofs,
+        res.payload.ok.resume_i_in_parent,
+        res.payload.ok.resume_depth,
+        0,
+        true,
+    };
+}
+
+inline WriteResult arr_append_entry(uint8_t* base,
+                                    size_t cap,
+                                    size_t used_size,
+                                    size_t root_ofs,
+                                    uint8_t val_type,
+                                    const uint8_t* val_ptr,
+                                    size_t val_len,
+                                    bool has_payload) noexcept {
+    if ((base == nullptr && cap > 0) || cap > kMaxSliceLen ||
+        used_size > kMaxSliceLen || root_ofs > kMaxSliceLen ||
+        val_len > kMaxSliceLen ||
+        (has_payload && val_ptr == nullptr && val_len > 0)) [[unlikely]] {
+        return WriteResult{-1, used_size, 0, 0, -1, 0, 0, -9, false};
+    }
+    const telos_slice_u8 val_slice =
+        (has_payload && val_len > 0) ? make_slice(val_ptr, val_len) : telos_slice_u8{nullptr, 0};
+    const auto res = ::lite3_telos_arr_append_entry(
+        make_mut_slice(base, cap),
+        static_cast<int64_t>(used_size),
+        static_cast<int64_t>(root_ofs),
+        val_type,
+        val_slice,
+        static_cast<int64_t>(val_len),
+        has_payload);
+    if (res.tag != 0) {
+        return WriteResult{-1, used_size, 0, 0, -1, 0, 0, res.payload.err, false};
+    }
+    return WriteResult{
+        res.payload.ok.status,
+        static_cast<size_t>(res.payload.ok.new_used_size),
+        static_cast<size_t>(res.payload.ok.val_ofs),
+        static_cast<size_t>(res.payload.ok.needed_bytes),
+        res.payload.ok.resume_parent_ofs,
+        res.payload.ok.resume_i_in_parent,
+        res.payload.ok.resume_depth,
+        0,
+        true,
+    };
+}
+
+inline EraseResult erase_key(uint8_t* base,
+                             size_t cap,
+                             size_t used_size,
+                             size_t root_ofs,
+                             std::string_view key,
+                             uint32_t key_hash) noexcept {
+    if ((base == nullptr && cap > 0) || cap > kMaxSliceLen ||
+        used_size > kMaxSliceLen || root_ofs > kMaxSliceLen ||
+        key.size() > kMaxSliceLen || (key.data() == nullptr && !key.empty())) [[unlikely]] {
+        return EraseResult{false, -2, false};
+    }
+    const telos_slice_u8 key_slice =
+        !key.empty() ? make_slice(key) : telos_slice_u8{nullptr, 0};
+    const auto res = ::lite3_telos_erase_key(
+        make_mut_slice(base, cap),
+        static_cast<int64_t>(used_size),
+        static_cast<int64_t>(root_ofs),
+        key_slice,
+        key_hash);
+    if (res.tag != 0) {
+        return EraseResult{false, res.payload.err, false};
+    }
+    return EraseResult{res.payload.ok, 0, true};
+}
+
 } // namespace lite3cpp::telos_shim
 
 #endif // LITE3CPP_USE_TELOS

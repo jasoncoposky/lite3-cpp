@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace lite3cpp::legacy {
 
@@ -86,6 +87,64 @@ public:
 private:
   const uint8_t *m_data = nullptr;
   size_t m_size = 0;
+};
+
+// Pure legacy C++ B-tree writer reference buffer.
+// Preserved side-by-side with Telos-backed Buffer for Wave 3 differential testing
+// (and sharing the exact legacy C++ writer core used when LITE3CPP_USE_TELOS=OFF).
+class BufferLegacy {
+public:
+  BufferLegacy() noexcept = default;
+  explicit BufferLegacy(size_t initial_size);
+  explicit BufferLegacy(std::vector<uint8_t> raw);
+
+  void init_object();
+  void init_array();
+
+  void set_null(size_t ofs, const HashedKey &key);
+  void set_bool(size_t ofs, const HashedKey &key, bool value);
+  void set_i64(size_t ofs, const HashedKey &key, int64_t value);
+  void set_f64(size_t ofs, const HashedKey &key, double value);
+  void set_str(size_t ofs, const HashedKey &key, std::string_view value);
+  void set_bytes(size_t ofs, const HashedKey &key,
+                 std::span<const std::byte> value);
+  std::span<std::byte> set_bytes_uninitialized(size_t ofs, const HashedKey &key,
+                                               size_t len);
+  std::span<std::byte> set_bytes_aligned_uninitialized(size_t ofs,
+                                                       const HashedKey &key,
+                                                       size_t len,
+                                                       size_t alignment);
+  size_t set_obj(size_t ofs, const HashedKey &key);
+  size_t set_arr(size_t ofs, const HashedKey &key);
+
+  bool erase(size_t ofs, const HashedKey &key);
+
+  void arr_append_null(size_t ofs);
+  void arr_append_bool(size_t ofs, bool value);
+  void arr_append_i64(size_t ofs, int64_t value);
+  void arr_append_f64(size_t ofs, double value);
+  void arr_append_str(size_t ofs, std::string_view value);
+  void arr_append_bytes(size_t ofs, std::span<const std::byte> value);
+  std::span<std::byte> arr_append_bytes_uninitialized(size_t ofs, size_t len);
+  size_t arr_append_obj(size_t ofs);
+  size_t arr_append_arr(size_t ofs);
+
+  const uint8_t *data() const noexcept { return m_data.data(); }
+  size_t size() const noexcept { return m_used_size; }
+  BufferViewLegacy view() const noexcept {
+    return BufferViewLegacy(m_data.data(), m_used_size);
+  }
+
+private:
+  void ensure_capacity(size_t required_bytes);
+  void init_structure(Type type);
+  size_t set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
+                  const void *val_ptr, uint32_t type_flags);
+  size_t arr_append_impl(size_t ofs, size_t val_len, const void *val_ptr,
+                         Type type);
+
+  std::vector<uint8_t> m_data;
+  size_t m_used_size = 0;
 };
 
 } // namespace lite3cpp::legacy

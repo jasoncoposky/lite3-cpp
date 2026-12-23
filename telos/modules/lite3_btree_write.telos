@@ -1,0 +1,1936 @@
+(module "lite3_btree_write"
+  (ir_version 5)
+
+  (import "lite3_key_tag" (as "kt"))
+  (import "lite3_node_layout" (as "nl"))
+  (import "lite3_node_write" (as "nw"))
+
+  ; Wave 3 write result:
+  ;   status == 0 : success (new_used_size = updated used size, val_ofs = offset of Type tag)
+  ;   status == 1 : capacity needed (new_used_size = current valid used size,
+  ;                 needed_bytes = additional bytes needed above new_used_size)
+  ;   status == 2 : full-node split completed (new_used_size = updated used size,
+  ;                 val_ofs = next_node_ofs, resume_parent_ofs / resume_i_in_parent / resume_depth)
+  (struct "Lite3TelosWriteRes"
+    (vis public)
+    (field status i32)
+    (field new_used_size i64)
+    (field val_ofs i64)
+    (field needed_bytes i64)
+    (field resume_parent_ofs i64)
+    (field resume_i_in_parent i64)
+    (field resume_depth i32))
+
+  ; Pure scalar total value byte-length calculator matching src/buffer.cpp
+  ; Type enum: 0=Null, 1=Bool, 2=Int64, 3=Float64, 4=Bytes, 5=String, 6=Object, 7=Array, 8=Invalid
+  (fn "fn:calc_val_total_len"
+    (name "calc_val_total_len")
+    (export_c false)
+    (vis private)
+    (params (val_type u32) (val_len i64))
+    (ret i64)
+    (effects pure)
+    (requires (and (gte (var val_len) (i64 0)) (lte (var val_len) (i64 4294967295))))
+    (ensures (and (gte (var result) (add (i64 1) (var val_len)))
+                  (and (lte (var result) (add (i64 6) (var val_len)))
+                       (and (or (neq (var val_type) (u32 4)) (eq (var result) (add (i64 5) (var val_len))))
+                            (or (neq (var val_type) (u32 5)) (eq (var result) (add (i64 6) (var val_len))))))))
+    (body
+      (if (eq (var val_type) (u32 4))
+        (then
+          (ret (add (i64 5) (var val_len)))))
+      (if (eq (var val_type) (u32 5))
+        (then
+          (ret (add (i64 6) (var val_len)))))
+      (ret (add (i64 1) (var val_len)))))
+
+  ; Initialize a root Object or Array node at offset 0 matching Buffer::init_structure
+  (fn "fn:lite3_telos_init_structure"
+    (name "lite3_telos_init_structure")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:225" "sha256:6befe8a0bbcf08378835f2ddc9d7478055f49fc9a390775192223082e7e70645" "lite3cpp::Buffer::init_structure")
+    (params (buf (mut_slice u8)) (node_type u8))
+    (ret (result i64 i32))
+    (effects write_mem)
+    (body
+      (if (lt (slice_len (var buf)) (i64 96))
+        (then
+          (ret (err i64 i32 (i32 -1)))))
+      (expr (call "nw::fn:init_node_at" (var buf) (i64 0) (u32 1) (var node_type) (u32 0) (u32 0)))
+      (ret (ok i64 i32 (i64 96)))))
+
+  ; Shared private terminal helper: writes value tag + payload (or nested 96B node init)
+  ; at vstart, then encodes the key tag at start via Wave 1 lite3_telos_encode_key_tag on subslice.
+  (fn "fn:write_val_and_key_tag"
+    (name "write_val_and_key_tag")
+    (export_c false)
+    (vis private)
+    (params
+      (buf (mut_slice u8))
+      (start i64)
+      (key_tag_size i64)
+      (key_len i64)
+      (vstart i64)
+      (new_used i64)
+      (val_type u8)
+      (val_payload (slice u8))
+      (val_len i64)
+      (has_payload bool)
+      (is_append bool))
+    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (effects read_mem write_mem)
+    (requires
+      (and (gte (var start) (i64 0))
+      (and (gte (var vstart) (i64 0))
+      (and (gte (var val_len) (i64 0))
+      (and (lte (var val_len) (i64 4294967295))
+      (and (gte (var key_tag_size) (i64 0))
+      (and (lte (var key_tag_size) (i64 4))
+      (and (gte (var key_len) (i64 0))
+      (and (lte (var key_len) (i64 1073741822))
+      (and (or (var is_append)
+               (and (gte (var key_tag_size) (i64 1))
+                    (lte (var start) (sub (slice_len (var buf)) (var key_tag_size)))))
+           (or (not (var has_payload)) (gte (slice_len (var val_payload)) (var val_len)))))))))))))
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (gte (var vstart) (var buf_len))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+      (let vt u32 (cast u32 (var val_type)))
+      (slice_set buf (var vstart) (var val_type))
+      (if (or (eq (var vt) (u32 4)) (eq (var vt) (u32 5)))
+        (then
+          (if (or (lt (var buf_len) (i64 5)) (gt (var vstart) (sub (var buf_len) (i64 5))))
+            (then
+              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+          (let sz_u32 u32 (cast u32 (var val_len)))
+          (slice_set buf (add (var vstart) (i64 1)) (cast u8 (& (var sz_u32) (u32 255))))
+          (slice_set buf (add (var vstart) (i64 2)) (cast u8 (& (>> (var sz_u32) (u32 8)) (u32 255))))
+          (slice_set buf (add (var vstart) (i64 3)) (cast u8 (& (>> (var sz_u32) (u32 16)) (u32 255))))
+          (slice_set buf (add (var vstart) (i64 4)) (cast u8 (& (>> (var sz_u32) (u32 24)) (u32 255))))
+          (let p_ofs i64 (add (var vstart) (i64 5)))
+          (if (or (lt (var buf_len) (var val_len)) (gt (var p_ofs) (sub (var buf_len) (var val_len))))
+            (then
+              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+          (if (and (gt (var val_len) (i64 0)) (var has_payload))
+            (then
+              (slice_copy (var buf) (var p_ofs) (var val_payload) (i64 0) (var val_len))))
+          (if (eq (var vt) (u32 5))
+            (then
+              (let nul_ofs i64 (add (var p_ofs) (var val_len)))
+              (if (gte (var nul_ofs) (var buf_len))
+                (then
+                  (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+              (slice_set buf (var nul_ofs) (cast u8 (u32 0))))))
+        (else
+          (if (and (or (eq (var vt) (u32 6)) (eq (var vt) (u32 7)))
+                   (and (eq (var val_len) (i64 96)) (not (var has_payload))))
+            (then
+              (if (or (lt (var buf_len) (i64 97)) (gt (var vstart) (sub (var buf_len) (i64 97))))
+                (then
+                  (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+              (let npos i64 (add (var vstart) (i64 1)))
+              (let zi i64 (i64 0))
+              (while (lt (var zi) (i64 96))
+                (invariant (and (gte (var zi) (i64 0)) (lte (var zi) (i64 96))))
+                (decreases (sub (i64 96) (var zi)))
+                (body
+                  (slice_set buf (add (var npos) (var zi)) (cast u8 (u32 0)))
+                  (set zi (add (var zi) (i64 1)))))
+              (let ngt u32 (call "nw::fn:pack_gen_type" (u32 1) (var vt)))
+              (slice_set buf (var npos) (cast u8 (& (var ngt) (u32 255))))
+              (slice_set buf (add (var npos) (i64 1)) (cast u8 (& (>> (var ngt) (u32 8)) (u32 255))))
+              (slice_set buf (add (var npos) (i64 2)) (cast u8 (& (>> (var ngt) (u32 16)) (u32 255))))
+              (slice_set buf (add (var npos) (i64 3)) (cast u8 (& (>> (var ngt) (u32 24)) (u32 255)))))
+            (else
+              (if (and (gt (var val_len) (i64 0)) (var has_payload))
+                (then
+                  (let s_ofs i64 (add (var vstart) (i64 1)))
+                  (if (or (lt (var buf_len) (var val_len)) (gt (var s_ofs) (sub (var buf_len) (var val_len))))
+                    (then
+                      (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+                  (slice_copy (var buf) (var s_ofs) (var val_payload) (i64 0) (var val_len))))))))
+      (if (not (var is_append))
+        (then
+          (let _kt_res (result u64 i32)
+            (call "kt::fn:lite3_telos_encode_key_tag"
+                  (subslice (var buf) (var start) (var key_tag_size))
+                  (cast u64 (var key_len))))))
+      (ret (ok (struct "Lite3TelosWriteRes") i32
+               (struct_init "Lite3TelosWriteRes" (i32 0) (var new_used) (var vstart) (i64 0) (i64 -1) (i64 0) (i32 0))))))
+
+  ; Private terminal helper: insert new entry at slot_i OR append-fallback overwrite (is_overwrite=true)
+  (fn "fn:set_entry_insert_leaf"
+    (name "set_entry_insert_leaf")
+    (export_c false)
+    (vis private)
+    (params
+      (buf (mut_slice u8))
+      (cur_used i64)
+      (node_ofs i64)
+      (count i64)
+      (slot_i i64)
+      (key (slice u8))
+      (key_hash u32)
+      (key_tag_size i64)
+      (val_type u8)
+      (val_payload (slice u8))
+      (val_len i64)
+      (align_bytes i64)
+      (has_payload bool)
+      (is_append bool)
+      (is_overwrite bool))
+    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (effects read_mem write_mem)
+    (requires
+      (and (gte (var cur_used) (i64 96))
+      (and (lte (var cur_used) (slice_len (var buf)))
+      (and (gte (var node_ofs) (i64 0))
+      (and (lte (var node_ofs) (sub (var cur_used) (i64 96)))
+      (and (gte (var count) (i64 0))
+      (and (lt (var count) (i64 7))
+      (and (gte (var slot_i) (i64 0))
+      (and (lte (var slot_i) (var count))
+      (and (gte (var val_len) (i64 0))
+      (and (lte (var val_len) (i64 4294967295))
+      (and (gte (var align_bytes) (i64 1))
+      (and (lte (var align_bytes) (i64 16))
+      (and (eq (& (var align_bytes) (sub (var align_bytes) (i64 1))) (i64 0))
+      (and (gte (var key_tag_size) (i64 0))
+      (and (lte (var key_tag_size) (i64 4))
+      (and (lte (slice_len (var key)) (i64 1073741822))
+      (and (or (var is_append) (gte (var key_tag_size) (i64 1)))
+           (or (not (var has_payload)) (gte (slice_len (var val_payload)) (var val_len)))))))))))))))))))))
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (let vt u32 (cast u32 (var val_type)))
+      (let key_len i64 (slice_len (var key)))
+      (let klen i64 (i64 0))
+      (if (not (var is_append))
+        (then
+          (set klen (add (add (var key_len) (var key_tag_size)) (i64 1)))))
+      (let vlen i64 (call "fn:calc_val_total_len" (var vt) (var val_len)))
+
+      (if (gt (var cur_used) (i64 4294967295))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+      (let pad i64 (i64 0))
+      (if (and (eq (var vt) (u32 4)) (gt (var align_bytes) (i64 1)))
+        (then
+          (set pad (call "nw::fn:align_pad_pow2" (add (add (var cur_used) (var klen)) (i64 5)) (var align_bytes)))))
+      (let start i64 (add (var cur_used) (var pad)))
+      (if (gt (var start) (i64 4294967295))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+      (let vstart i64 (add (var start) (var klen)))
+      (let new_used i64 (add (var vstart) (var vlen)))
+      (let req_bytes i64 (sub (var new_used) (var cur_used)))
+      (if (gt (var start) (var buf_len))
+        (then
+          (ret (ok (struct "Lite3TelosWriteRes") i32
+                   (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var req_bytes) (i64 -1) (i64 0) (i32 0))))))
+      (if (not (var is_append))
+        (then
+          (if (or (lt (var buf_len) (var key_tag_size))
+                  (gt (var start) (sub (var buf_len) (var key_tag_size))))
+            (then
+              (ret (ok (struct "Lite3TelosWriteRes") i32
+                       (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var req_bytes) (i64 -1) (i64 0) (i32 0))))))
+          (let k_chk i64 (add (var start) (var key_tag_size)))
+          (if (or (lt (var buf_len) (var key_len))
+                  (gt (var k_chk) (sub (var buf_len) (var key_len))))
+            (then
+              (ret (ok (struct "Lite3TelosWriteRes") i32
+                       (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var req_bytes) (i64 -1) (i64 0) (i32 0))))))
+          (if (gte (add (var k_chk) (var key_len)) (var buf_len))
+            (then
+              (ret (ok (struct "Lite3TelosWriteRes") i32
+                       (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var req_bytes) (i64 -1) (i64 0) (i32 0))))))))
+      (if (gt (var new_used) (var buf_len))
+        (then
+          (ret (ok (struct "Lite3TelosWriteRes") i32
+                   (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var req_bytes) (i64 -1) (i64 0) (i32 0))))))
+
+      ; Read node's size_kc BEFORE any slice_set (keeps Z3 QF_ABV select-before-store clean!)
+      (let sk_ofs i64 (add (var node_ofs) (i64 32)))
+      (let sk0 u32 (cast u32 (slice_index (var buf) (var sk_ofs))))
+      (let sk1 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 1)))))
+      (let sk2 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 2)))))
+      (let sk3 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 3)))))
+      (let old_sk u32 (call "nw::fn:pack_u32_le" (var sk0) (var sk1) (var sk2) (var sk3)))
+      (let new_sk u32 (| (& (var old_sk) (u32 4294967288)) (& (cast u32 (add (var count) (i64 1))) (u32 7))))
+
+      (let p i64 (i64 0))
+      (while (lt (var p) (var pad))
+        (invariant (and (gte (var p) (i64 0)) (lte (var p) (var pad))))
+        (decreases (sub (var pad) (var p)))
+        (body
+          (slice_set buf (add (var cur_used) (var p)) (cast u8 (u32 0)))
+          (set p (add (var p) (i64 1)))))
+
+      (let slot_bytes i64 (mul (var slot_i) (i64 4)))
+      (if (not (var is_overwrite))
+        (then
+          (let shift_bytes i64 (mul (sub (var count) (var slot_i)) (i64 4)))
+          (slice_copy (var buf) (add (add (var node_ofs) (i64 8)) (var slot_bytes))
+                      (var buf) (add (add (var node_ofs) (i64 4)) (var slot_bytes))
+                      (var shift_bytes))
+          (slice_copy (var buf) (add (add (var node_ofs) (i64 40)) (var slot_bytes))
+                      (var buf) (add (add (var node_ofs) (i64 36)) (var slot_bytes))
+                      (var shift_bytes))
+          (let h_ofs i64 (add (add (var node_ofs) (i64 4)) (var slot_bytes)))
+          (slice_set buf (var h_ofs) (cast u8 (& (var key_hash) (u32 255))))
+          (slice_set buf (add (var h_ofs) (i64 1)) (cast u8 (& (>> (var key_hash) (u32 8)) (u32 255))))
+          (slice_set buf (add (var h_ofs) (i64 2)) (cast u8 (& (>> (var key_hash) (u32 16)) (u32 255))))
+          (slice_set buf (add (var h_ofs) (i64 3)) (cast u8 (& (>> (var key_hash) (u32 24)) (u32 255))))
+          (slice_set buf (var sk_ofs) (cast u8 (& (var new_sk) (u32 255))))
+          (slice_set buf (add (var sk_ofs) (i64 1)) (cast u8 (& (>> (var new_sk) (u32 8)) (u32 255))))
+          (slice_set buf (add (var sk_ofs) (i64 2)) (cast u8 (& (>> (var new_sk) (u32 16)) (u32 255))))
+          (slice_set buf (add (var sk_ofs) (i64 3)) (cast u8 (& (>> (var new_sk) (u32 24)) (u32 255))))))
+
+      (let kv_ofs_pos i64 (add (add (var node_ofs) (i64 36)) (var slot_bytes)))
+      (let start_u32 u32 (cast u32 (var start)))
+      (slice_set buf (var kv_ofs_pos) (cast u8 (& (var start_u32) (u32 255))))
+      (slice_set buf (add (var kv_ofs_pos) (i64 1)) (cast u8 (& (>> (var start_u32) (u32 8)) (u32 255))))
+      (slice_set buf (add (var kv_ofs_pos) (i64 2)) (cast u8 (& (>> (var start_u32) (u32 16)) (u32 255))))
+      (slice_set buf (add (var kv_ofs_pos) (i64 3)) (cast u8 (& (>> (var start_u32) (u32 24)) (u32 255))))
+
+      (if (not (var is_append))
+        (then
+          (let k_dst i64 (add (var start) (var key_tag_size)))
+          (slice_copy (var buf) (var k_dst) (var key) (i64 0) (var key_len))
+          (slice_set buf (add (var k_dst) (var key_len)) (cast u8 (u32 0)))))
+
+      (ret (call "fn:write_val_and_key_tag"
+                 (var buf) (var start) (var key_tag_size) (var key_len) (var vstart) (var new_used)
+                 (var val_type) (var val_payload) (var val_len) (var has_payload) (var is_append)))))
+
+  ; Private terminal helper: matched existing key fast/general in-place overwrite or fallback tail-call
+  (fn "fn:set_entry_overwrite_or_append"
+    (name "set_entry_overwrite_or_append")
+    (export_c false)
+    (vis private)
+    (params
+      (buf (mut_slice u8))
+      (cur_used i64)
+      (node_ofs i64)
+      (slot_i i64)
+      (matched_val_ofs i64)
+      (key (slice u8))
+      (key_tag_size i64)
+      (val_type u8)
+      (val_payload (slice u8))
+      (val_len i64)
+      (align_bytes i64)
+      (has_payload bool)
+      (is_append bool))
+    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (effects read_mem write_mem)
+    (requires
+      (and (gte (var cur_used) (i64 96))
+      (and (lte (var cur_used) (slice_len (var buf)))
+      (and (gte (var node_ofs) (i64 0))
+      (and (lte (var node_ofs) (sub (var cur_used) (i64 96)))
+      (and (gte (var slot_i) (i64 0))
+      (and (lt (var slot_i) (i64 7))
+      (and (gte (var val_len) (i64 0))
+      (and (lte (var val_len) (i64 4294967295))
+      (and (gte (var align_bytes) (i64 1))
+      (and (lte (var align_bytes) (i64 16))
+      (and (eq (& (var align_bytes) (sub (var align_bytes) (i64 1))) (i64 0))
+      (and (gte (var key_tag_size) (i64 0))
+      (and (lte (var key_tag_size) (i64 4))
+      (and (lte (slice_len (var key)) (i64 1073741822))
+      (and (or (var is_append) (gte (var key_tag_size) (i64 1)))
+           (or (not (var has_payload)) (gte (slice_len (var val_payload)) (var val_len)))))))))))))))))))
+    (body
+      (let vo i64 (var matched_val_ofs))
+      (if (or (lt (var vo) (i64 0)) (gte (var vo) (var cur_used)))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -11)))))
+      (let existing_type u32 (cast u32 (slice_index (var buf) (var vo))))
+      (let vt u32 (cast u32 (var val_type)))
+
+      ; Fast path for same-type fixed-size in-place overwrites (Int64/Float64/Bool/Null)
+      (if (eq (var existing_type) (var vt))
+        (then
+          (if (and (or (eq (var vt) (u32 2)) (eq (var vt) (u32 3)))
+                   (and (eq (var val_len) (i64 8))
+                        (and (var has_payload) (gte (sub (var cur_used) (var vo)) (i64 9)))))
+            (then
+              (slice_copy (var buf) (add (var vo) (i64 1)) (var val_payload) (i64 0) (i64 8))
+              (ret (ok (struct "Lite3TelosWriteRes") i32
+                       (struct_init "Lite3TelosWriteRes" (i32 0) (var cur_used) (var vo) (i64 0) (i64 -1) (i64 0) (i32 0))))))
+          (if (and (eq (var vt) (u32 1))
+                   (and (eq (var val_len) (i64 1))
+                        (and (var has_payload) (gte (sub (var cur_used) (var vo)) (i64 2)))))
+            (then
+              (slice_set buf (add (var vo) (i64 1)) (slice_index (var val_payload) (i64 0)))
+              (ret (ok (struct "Lite3TelosWriteRes") i32
+                       (struct_init "Lite3TelosWriteRes" (i32 0) (var cur_used) (var vo) (i64 0) (i64 -1) (i64 0) (i32 0))))))
+          (if (eq (var vt) (u32 0))
+            (then
+              (ret (ok (struct "Lite3TelosWriteRes") i32
+                       (struct_init "Lite3TelosWriteRes" (i32 0) (var cur_used) (var vo) (i64 0) (i64 -1) (i64 0) (i32 0))))))))
+
+      ; Compute existing_total_len and validate bounds
+      (let val_total_len i64 (call "fn:calc_val_total_len" (var vt) (var val_len)))
+      (let existing_total_len i64 (i64 1))
+      (if (or (eq (var existing_type) (u32 4)) (eq (var existing_type) (u32 5)))
+        (then
+          (if (lt (sub (var cur_used) (var vo)) (i64 5))
+            (then
+              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -12)))))
+          (let eb0 u32 (cast u32 (slice_index (var buf) (add (var vo) (i64 1)))))
+          (let eb1 u32 (cast u32 (slice_index (var buf) (add (var vo) (i64 2)))))
+          (let eb2 u32 (cast u32 (slice_index (var buf) (add (var vo) (i64 3)))))
+          (let eb3 u32 (cast u32 (slice_index (var buf) (add (var vo) (i64 4)))))
+          (let raw_vlen i64 (cast i64 (call "nw::fn:pack_u32_le" (var eb0) (var eb1) (var eb2) (var eb3))))
+          (set existing_total_len (add (i64 5) (var raw_vlen)))
+          (if (eq (var existing_type) (u32 5))
+            (then
+              (set existing_total_len (add (var existing_total_len) (i64 1))))))
+        (else
+          (if (eq (var existing_type) (u32 1))
+            (then
+              (set existing_total_len (i64 2)))
+            (else
+              (if (or (eq (var existing_type) (u32 2)) (eq (var existing_type) (u32 3)))
+                (then
+                  (set existing_total_len (i64 9))))))))
+
+      (if (and (neq (var existing_type) (u32 6))
+               (and (neq (var existing_type) (u32 7))
+                    (gt (var existing_total_len) (sub (var cur_used) (var vo)))))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -7)))))
+
+      ; General in-place overwrite (reuse verified write_val_and_key_tag with is_append=true!)
+      (if (and (neq (var vt) (u32 6))
+               (and (neq (var vt) (u32 7))
+                    (and (neq (var existing_type) (u32 6))
+                         (and (neq (var existing_type) (u32 7))
+                              (and (neq (var existing_type) (u32 8))
+                                   (eq (var existing_total_len) (var val_total_len)))))))
+        (then
+          (let alignment_ok bool (bool true))
+          (if (and (eq (var vt) (u32 4)) (gt (var align_bytes) (i64 1)))
+            (then
+              (if (or (lt (sub (var cur_used) (var vo)) (i64 5))
+                      (neq (& (add (var vo) (i64 5)) (sub (var align_bytes) (i64 1))) (i64 0)))
+                (then
+                  (set alignment_ok (bool false))))))
+          (if (var alignment_ok)
+            (then
+              (ret (call "fn:write_val_and_key_tag"
+                         (var buf) (var vo) (i64 0) (i64 0) (var vo) (var cur_used)
+                         (var val_type) (var val_payload) (var val_len) (var has_payload) (bool true)))))))
+
+      (ret (call "fn:set_entry_insert_leaf"
+                 (var buf) (var cur_used) (var node_ofs) (i64 6) (var slot_i)
+                 (var key) (u32 0) (var key_tag_size) (var val_type) (var val_payload)
+                 (var val_len) (var align_bytes) (var has_payload) (var is_append) (bool true)))))
+
+  ; Private terminal helper: resolve rare key_hash == med_hash collision post-split (0 writes before read!)
+  (fn "fn:set_entry_split_med_collision"
+    (name "set_entry_split_med_collision")
+    (export_c false)
+    (vis private)
+    (params
+      (buf (mut_slice u8))
+      (cur_used i64)
+      (parent_ofs i64)
+      (i_in_parent i64)
+      (left_ofs i64)
+      (sibling_ofs i64)
+      (depth i32)
+      (med_kv_ofs i64)
+      (key (slice u8))
+      (key_tag_size i64)
+      (val_type u8)
+      (val_payload (slice u8))
+      (val_len i64)
+      (align_bytes i64)
+      (has_payload bool)
+      (is_append bool))
+    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (effects read_mem write_mem)
+    (requires
+      (and (gte (var cur_used) (i64 96))
+      (and (lte (var cur_used) (slice_len (var buf)))
+      (and (lte (var cur_used) (i64 4294967296))
+      (and (gte (var parent_ofs) (i64 0))
+      (and (lte (var parent_ofs) (sub (var cur_used) (i64 96)))
+      (and (gte (var i_in_parent) (i64 0))
+      (and (lt (var i_in_parent) (i64 7))
+      (and (gte (var val_len) (i64 0))
+      (and (lte (var val_len) (i64 4294967295))
+      (and (gte (var align_bytes) (i64 1))
+      (and (lte (var align_bytes) (i64 16))
+      (and (eq (& (var align_bytes) (sub (var align_bytes) (i64 1))) (i64 0))
+      (and (gte (var key_tag_size) (i64 0))
+      (and (lte (var key_tag_size) (i64 4))
+      (and (lte (slice_len (var key)) (i64 1073741822))
+      (and (or (var is_append) (gte (var key_tag_size) (i64 1)))
+           (or (not (var has_payload)) (gte (slice_len (var val_payload)) (var val_len))))))))))))))))))))
+    (body
+      (if (var is_append)
+        (then
+          (ret (call "fn:set_entry_overwrite_or_append"
+                     (var buf) (var cur_used) (var parent_ofs) (var i_in_parent) (var med_kv_ofs)
+                     (var key) (var key_tag_size) (var val_type) (var val_payload)
+                     (var val_len) (var align_bytes) (var has_payload) (var is_append)))))
+      (if (or (lt (var med_kv_ofs) (i64 0)) (gte (var med_kv_ofs) (var cur_used)))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -10)))))
+      (let m_first u8 (slice_index (var buf) (var med_kv_ofs)))
+      (let m_tb i64 (add (cast i64 (& (cast u32 (var m_first)) (u32 3))) (i64 1)))
+      (if (gt (var m_tb) (sub (var cur_used) (var med_kv_ofs)))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -10)))))
+      (let m_raw u32 (cast u32 (var m_first)))
+      (let mb i64 (i64 1))
+      (while (lt (var mb) (var m_tb))
+        (invariant (and (gte (var mb) (i64 1)) (lte (var mb) (var m_tb))))
+        (decreases (sub (var m_tb) (var mb)))
+        (body
+          (let mbv u32 (cast u32 (slice_index (var buf) (add (var med_kv_ofs) (var mb)))))
+          (set m_raw (| (var m_raw) (<< (var mbv) (cast u32 (mul (var mb) (i64 8))))))
+          (set mb (add (var mb) (i64 1)))))
+      (let m_ofs i64 (add (var med_kv_ofs) (var m_tb)))
+      (let m_len64 i64 (cast i64 (>> (var m_raw) (u32 2))))
+      (if (or (lt (var m_len64) (i64 1))
+              (gt (var m_len64) (sub (var cur_used) (var m_ofs))))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -10)))))
+      (let key_len i64 (slice_len (var key)))
+      (let m_ex_len i64 (sub (var m_len64) (i64 1)))
+      (let m_cmin i64 (var m_ex_len))
+      (if (lt (var key_len) (var m_cmin))
+        (then
+          (set m_cmin (var key_len))))
+      (if (or (lt (var m_cmin) (i64 0)) (gt (var m_cmin) (sub (var cur_used) (var m_ofs))))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -10)))))
+      (let m_end i64 (add (var m_ofs) (var m_cmin)))
+      (let m_cur i64 (var m_ofs))
+      (let mcmp i32 (i32 0))
+      (let mj i64 (i64 0))
+      (let m_active i64 (i64 1))
+      (while (and (eq (var m_active) (i64 1))
+                  (and (lt (var m_cur) (var m_end))
+                       (and (lt (var m_cur) (var cur_used))
+                            (lt (var mj) (var m_cmin)))))
+        (invariant (and (gte (var m_cur) (var m_ofs))
+                        (and (lte (var m_cur) (var m_end))
+                             (and (lte (var m_cur) (var cur_used))
+                                  (and (gte (var mj) (i64 0))
+                                       (and (lte (var mj) (var m_cmin))
+                                            (and (gte (var m_active) (i64 0)) (lte (var m_active) (i64 1)))))))))
+        (decreases (add (add (sub (var m_cmin) (var mj)) (sub (var m_cmin) (var mj))) (var m_active)))
+        (body
+          (let ma u32 (cast u32 (slice_index (var buf) (var m_cur))))
+          (let mbc u32 (cast u32 (slice_index (var key) (var mj))))
+          (if (neq (var ma) (var mbc))
+            (then
+              (if (lt (var ma) (var mbc))
+                (then
+                  (set mcmp (i32 -1)))
+                (else
+                  (set mcmp (i32 1))))
+              (set m_active (i64 0)))
+            (else
+              (set m_cur (add (var m_cur) (i64 1)))
+              (set mj (add (var mj) (i64 1)))))))
+      (if (eq (var m_active) (i64 1))
+        (then
+          (if (lt (var m_ex_len) (var key_len))
+            (then
+              (set mcmp (i32 -1)))
+            (else
+              (if (gt (var m_ex_len) (var key_len))
+                (then
+                  (set mcmp (i32 1))))))))
+      (if (eq (var mcmp) (i32 0))
+        (then
+          (ret (call "fn:set_entry_overwrite_or_append"
+                     (var buf) (var cur_used) (var parent_ofs) (var i_in_parent)
+                     (add (var m_ofs) (var m_len64))
+                     (var key) (var key_tag_size) (var val_type) (var val_payload)
+                     (var val_len) (var align_bytes) (var has_payload) (var is_append)))))
+      (if (lt (var mcmp) (i32 0))
+        (then
+          (ret (ok (struct "Lite3TelosWriteRes") i32
+                   (struct_init "Lite3TelosWriteRes" (i32 2) (var cur_used) (var sibling_ofs) (i64 0)
+                                (var parent_ofs) (add (var i_in_parent) (i64 1)) (var depth))))))
+      (ret (ok (struct "Lite3TelosWriteRes") i32
+               (struct_init "Lite3TelosWriteRes" (i32 2) (var cur_used) (var left_ofs) (i64 0)
+                            (var parent_ofs) (var i_in_parent) (var depth))))))
+
+  ; Private terminal helper: split full child (and promote median into parent), returning exact post-split resume state.
+  (fn "fn:set_entry_split_child"
+    (name "set_entry_split_child")
+    (export_c false)
+    (vis private)
+    (params
+      (buf (mut_slice u8))
+      (cur_used i64)
+      (parent_ofs i64)
+      (i_in_parent i64)
+      (node_ofs i64)
+      (depth i32)
+      (key (slice u8))
+      (key_hash u32)
+      (key_tag_size i64)
+      (val_type u8)
+      (val_payload (slice u8))
+      (val_len i64)
+      (align_bytes i64)
+      (has_payload bool)
+      (is_append bool))
+    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (effects read_mem write_mem)
+    (requires
+      (and (gte (var cur_used) (i64 96))
+      (and (lte (var cur_used) (sub (slice_len (var buf)) (i64 96)))
+      (and (gte (var parent_ofs) (i64 0))
+      (and (lte (var parent_ofs) (sub (var cur_used) (i64 96)))
+      (and (gte (var node_ofs) (i64 0))
+      (and (lte (var node_ofs) (sub (var cur_used) (i64 96)))
+      (and (lte (var cur_used) (i64 4294967200))
+      (and (gte (var val_len) (i64 0))
+      (and (lte (var val_len) (i64 4294967295))
+      (and (gte (var align_bytes) (i64 1))
+      (and (lte (var align_bytes) (i64 16))
+      (and (eq (& (var align_bytes) (sub (var align_bytes) (i64 1))) (i64 0))
+      (and (gte (var key_tag_size) (i64 0))
+      (and (lte (var key_tag_size) (i64 4))
+      (and (lte (slice_len (var key)) (i64 1073741822))
+      (and (or (var is_append) (gte (var key_tag_size) (i64 1)))
+           (or (not (var has_payload)) (gte (slice_len (var val_payload)) (var val_len))))))))))))))))))))
+    (body
+      (let psk_ofs i64 (add (var parent_ofs) (i64 32)))
+      (let psk0 u32 (cast u32 (slice_index (var buf) (var psk_ofs))))
+      (let psk1 u32 (cast u32 (slice_index (var buf) (add (var psk_ofs) (i64 1)))))
+      (let psk2 u32 (cast u32 (slice_index (var buf) (add (var psk_ofs) (i64 2)))))
+      (let psk3 u32 (cast u32 (slice_index (var buf) (add (var psk_ofs) (i64 3)))))
+      (let parent_sk u32 (call "nw::fn:pack_u32_le" (var psk0) (var psk1) (var psk2) (var psk3)))
+      (let parent_kc i64 (cast i64 (call "nl::fn:unpack_node_key_count" (var parent_sk))))
+      (if (or (lt (var i_in_parent) (i64 0))
+              (or (gt (var i_in_parent) (var parent_kc))
+                  (gte (var parent_kc) (i64 7))))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -6)))))
+      (let pch_ofs i64 (add (add (var parent_ofs) (i64 64)) (mul (var i_in_parent) (i64 4))))
+      (let pc0 u32 (cast u32 (slice_index (var buf) (var pch_ofs))))
+      (let pc1 u32 (cast u32 (slice_index (var buf) (add (var pch_ofs) (i64 1)))))
+      (let pc2 u32 (cast u32 (slice_index (var buf) (add (var pch_ofs) (i64 2)))))
+      (let pc3 u32 (cast u32 (slice_index (var buf) (add (var pch_ofs) (i64 3)))))
+      (if (neq (cast i64 (call "nw::fn:pack_u32_le" (var pc0) (var pc1) (var pc2) (var pc3))) (var node_ofs))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -6)))))
+
+      ; Read node's child_ofs[0], size_kc, med_hash, med_kv_ofs BEFORE any slice_set/slice_copy!
+      (let nc0_0 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 64)))))
+      (let nc0_1 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 65)))))
+      (let nc0_2 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 66)))))
+      (let nc0_3 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 67)))))
+      (let is_internal bool (neq (call "nw::fn:pack_u32_le" (var nc0_0) (var nc0_1) (var nc0_2) (var nc0_3)) (u32 0)))
+      (let nsk_ofs i64 (add (var node_ofs) (i64 32)))
+      (let q0 u32 (cast u32 (slice_index (var buf) (var nsk_ofs))))
+      (let q1 u32 (cast u32 (slice_index (var buf) (add (var nsk_ofs) (i64 1)))))
+      (let q2 u32 (cast u32 (slice_index (var buf) (add (var nsk_ofs) (i64 2)))))
+      (let q3 u32 (cast u32 (slice_index (var buf) (add (var nsk_ofs) (i64 3)))))
+      (let q_new_sk u32 (| (& (call "nw::fn:pack_u32_le" (var q0) (var q1) (var q2) (var q3)) (u32 4294967288)) (u32 3)))
+
+      (let mh0 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 16)))))
+      (let mh1 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 17)))))
+      (let mh2 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 18)))))
+      (let mh3 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 19)))))
+      (let med_hash u32 (call "nw::fn:pack_u32_le" (var mh0) (var mh1) (var mh2) (var mh3)))
+
+      (let mk0 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 48)))))
+      (let mk1 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 49)))))
+      (let mk2 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 50)))))
+      (let mk3 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 51)))))
+      (let med_kv_ofs i64 (cast i64 (call "nw::fn:pack_u32_le" (var mk0) (var mk1) (var mk2) (var mk3))))
+
+      (let sibling_ofs i64 (var cur_used))
+      (let new_used i64 (add (var cur_used) (i64 96)))
+      (let zs i64 (i64 0))
+      (while (lt (var zs) (i64 96))
+        (invariant (and (gte (var zs) (i64 0)) (lte (var zs) (i64 96))))
+        (decreases (sub (i64 96) (var zs)))
+        (body
+          (slice_set buf (add (var sibling_ofs) (var zs)) (cast u8 (u32 0)))
+          (set zs (add (var zs) (i64 1)))))
+
+      (slice_copy (var buf) (var sibling_ofs) (var buf) (var node_ofs) (i64 4))
+      (slice_copy (var buf) (add (var sibling_ofs) (i64 4))
+                  (var buf) (add (var node_ofs) (i64 20)) (i64 12))
+      (slice_copy (var buf) (add (var sibling_ofs) (i64 36))
+                  (var buf) (add (var node_ofs) (i64 52)) (i64 12))
+      (if (var is_internal)
+        (then
+          (slice_copy (var buf) (add (var sibling_ofs) (i64 64))
+                      (var buf) (add (var node_ofs) (i64 80)) (i64 16))))
+
+      (let sib_sk u32 (call "nw::fn:pack_size_kc" (u32 0) (u32 3)))
+      (slice_set buf (add (var sibling_ofs) (i64 32)) (cast u8 (& (var sib_sk) (u32 255))))
+      (slice_set buf (add (var sibling_ofs) (i64 33)) (cast u8 (& (>> (var sib_sk) (u32 8)) (u32 255))))
+      (slice_set buf (add (var sibling_ofs) (i64 34)) (cast u8 (& (>> (var sib_sk) (u32 16)) (u32 255))))
+      (slice_set buf (add (var sibling_ofs) (i64 35)) (cast u8 (& (>> (var sib_sk) (u32 24)) (u32 255))))
+
+      (let p_shift_bytes i64 (mul (sub (var parent_kc) (var i_in_parent)) (i64 4)))
+      (let p_slot_bytes i64 (mul (var i_in_parent) (i64 4)))
+      (slice_copy (var buf) (add (add (var parent_ofs) (i64 8)) (var p_slot_bytes))
+                  (var buf) (add (add (var parent_ofs) (i64 4)) (var p_slot_bytes))
+                  (var p_shift_bytes))
+      (slice_copy (var buf) (add (add (var parent_ofs) (i64 40)) (var p_slot_bytes))
+                  (var buf) (add (add (var parent_ofs) (i64 36)) (var p_slot_bytes))
+                  (var p_shift_bytes))
+      (slice_copy (var buf) (add (add (var parent_ofs) (i64 72)) (var p_slot_bytes))
+                  (var buf) (add (add (var parent_ofs) (i64 68)) (var p_slot_bytes))
+                  (var p_shift_bytes))
+
+      (slice_copy (var buf) (add (add (var parent_ofs) (i64 4)) (var p_slot_bytes))
+                  (var buf) (add (var node_ofs) (i64 16)) (i64 4))
+      (slice_copy (var buf) (add (add (var parent_ofs) (i64 36)) (var p_slot_bytes))
+                  (var buf) (add (var node_ofs) (i64 48)) (i64 4))
+      (let sib_u32 u32 (cast u32 (var sibling_ofs)))
+      (let p_sib_pos i64 (add (add (var parent_ofs) (i64 68)) (var p_slot_bytes)))
+      (slice_set buf (var p_sib_pos) (cast u8 (& (var sib_u32) (u32 255))))
+      (slice_set buf (add (var p_sib_pos) (i64 1)) (cast u8 (& (>> (var sib_u32) (u32 8)) (u32 255))))
+      (slice_set buf (add (var p_sib_pos) (i64 2)) (cast u8 (& (>> (var sib_u32) (u32 16)) (u32 255))))
+      (slice_set buf (add (var p_sib_pos) (i64 3)) (cast u8 (& (>> (var sib_u32) (u32 24)) (u32 255))))
+
+      (let new_parent_sk u32 (call "nw::fn:pack_size_kc"
+                                   (call "nl::fn:unpack_node_size" (var parent_sk))
+                                   (cast u32 (add (var parent_kc) (i64 1)))))
+      (slice_set buf (var psk_ofs) (cast u8 (& (var new_parent_sk) (u32 255))))
+      (slice_set buf (add (var psk_ofs) (i64 1)) (cast u8 (& (>> (var new_parent_sk) (u32 8)) (u32 255))))
+      (slice_set buf (add (var psk_ofs) (i64 2)) (cast u8 (& (>> (var new_parent_sk) (u32 16)) (u32 255))))
+      (slice_set buf (add (var psk_ofs) (i64 3)) (cast u8 (& (>> (var new_parent_sk) (u32 24)) (u32 255))))
+
+      (slice_set buf (var nsk_ofs) (cast u8 (& (var q_new_sk) (u32 255))))
+      (slice_set buf (add (var nsk_ofs) (i64 1)) (cast u8 (& (>> (var q_new_sk) (u32 8)) (u32 255))))
+      (slice_set buf (add (var nsk_ofs) (i64 2)) (cast u8 (& (>> (var q_new_sk) (u32 16)) (u32 255))))
+      (slice_set buf (add (var nsk_ofs) (i64 3)) (cast u8 (& (>> (var q_new_sk) (u32 24)) (u32 255))))
+
+      (if (gt (var key_hash) (var med_hash))
+        (then
+          (ret (ok (struct "Lite3TelosWriteRes") i32
+                   (struct_init "Lite3TelosWriteRes" (i32 2) (var new_used) (var sibling_ofs) (i64 0)
+                                (var parent_ofs) (add (var i_in_parent) (i64 1)) (var depth))))))
+      (if (lt (var key_hash) (var med_hash))
+        (then
+          (ret (ok (struct "Lite3TelosWriteRes") i32
+                   (struct_init "Lite3TelosWriteRes" (i32 2) (var new_used) (var node_ofs) (i64 0)
+                                (var parent_ofs) (var i_in_parent) (var depth))))))
+      (ret (call "fn:set_entry_split_med_collision"
+                 (var buf) (var new_used) (var parent_ofs) (var i_in_parent)
+                 (var node_ofs) (var sibling_ofs) (var depth) (var med_kv_ofs)
+                 (var key) (var key_tag_size) (var val_type) (var val_payload)
+                 (var val_len) (var align_bytes) (var has_payload) (var is_append)))))
+
+  ; Private terminal helper: align & optionally root-split, then tail-call set_entry_split_child
+  (fn "fn:set_entry_split_node"
+    (name "set_entry_split_node")
+    (export_c false)
+    (vis private)
+    (params
+      (buf (mut_slice u8))
+      (cur_used i64)
+      (parent_ofs i64)
+      (i_in_parent i64)
+      (node_ofs i64)
+      (node_sk u32)
+      (depth i32)
+      (key (slice u8))
+      (key_hash u32)
+      (key_tag_size i64)
+      (val_type u8)
+      (val_payload (slice u8))
+      (val_len i64)
+      (align_bytes i64)
+      (has_payload bool)
+      (is_append bool))
+    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (effects read_mem write_mem)
+    (requires
+      (and (gte (var cur_used) (i64 96))
+      (and (lte (var cur_used) (slice_len (var buf)))
+      (and (gte (var node_ofs) (i64 0))
+      (and (lte (var node_ofs) (sub (var cur_used) (i64 96)))
+      (and (gte (var depth) (i32 0))
+      (and (lte (var depth) (i32 12))
+      (and (or (eq (var parent_ofs) (i64 -1))
+               (and (gte (var parent_ofs) (i64 0))
+                    (lte (var parent_ofs) (sub (var cur_used) (i64 96)))))
+      (and (gte (var val_len) (i64 0))
+      (and (lte (var val_len) (i64 4294967295))
+      (and (gte (var align_bytes) (i64 1))
+      (and (lte (var align_bytes) (i64 16))
+      (and (eq (& (var align_bytes) (sub (var align_bytes) (i64 1))) (i64 0))
+      (and (gte (var key_tag_size) (i64 0))
+      (and (lte (var key_tag_size) (i64 4))
+      (and (lte (slice_len (var key)) (i64 1073741822))
+      (and (or (var is_append) (gte (var key_tag_size) (i64 1)))
+           (or (not (var has_payload)) (gte (slice_len (var val_payload)) (var val_len))))))))))))))))))))
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (gt (var cur_used) (i64 4294966900))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+      (let pad_align i64 (call "nw::fn:align_pad_pow2" (var cur_used) (i64 4)))
+      (let space_needed i64 (i64 96))
+      (if (eq (var parent_ofs) (i64 -1))
+        (then
+          (set space_needed (i64 192))))
+      (let split_req i64 (add (add (var space_needed) (var pad_align)) (i64 128)))
+      (if (gt (var split_req) (sub (var buf_len) (var cur_used)))
+        (then
+          (ret (ok (struct "Lite3TelosWriteRes") i32
+                   (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var split_req) (i64 -1) (i64 0) (i32 0))))))
+
+      (let rg0 u32 (cast u32 (slice_index (var buf) (var node_ofs))))
+      (let rg1 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 1)))))
+      (let rg2 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 2)))))
+      (let rg3 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 3)))))
+      (let root_gt u32 (call "nw::fn:pack_u32_le" (var rg0) (var rg1) (var rg2) (var rg3)))
+
+      (let pa i64 (i64 0))
+      (while (lt (var pa) (var pad_align))
+        (invariant (and (gte (var pa) (i64 0)) (lte (var pa) (var pad_align))))
+        (decreases (sub (var pad_align) (var pa)))
+        (body
+          (slice_set buf (add (var cur_used) (var pa)) (cast u8 (u32 0)))
+          (set pa (add (var pa) (i64 1)))))
+      (set cur_used (add (var cur_used) (var pad_align)))
+
+      (if (eq (var parent_ofs) (i64 -1))
+        (then
+          (let moves_to i64 (var cur_used))
+          (set cur_used (add (var cur_used) (i64 96)))
+          (slice_copy (var buf) (var moves_to) (var buf) (var node_ofs) (i64 96))
+
+          (let new_root_sk u32 (call "nw::fn:pack_size_kc" (call "nl::fn:unpack_node_size" (var node_sk)) (u32 0)))
+          (let zr i64 (i64 0))
+          (while (lt (var zr) (i64 96))
+            (invariant (and (gte (var zr) (i64 0)) (lte (var zr) (i64 96))))
+            (decreases (sub (i64 96) (var zr)))
+            (body
+              (slice_set buf (add (var node_ofs) (var zr)) (cast u8 (u32 0)))
+              (set zr (add (var zr) (i64 1)))))
+
+          (slice_set buf (var node_ofs) (cast u8 (& (var root_gt) (u32 255))))
+          (slice_set buf (add (var node_ofs) (i64 1)) (cast u8 (& (>> (var root_gt) (u32 8)) (u32 255))))
+          (slice_set buf (add (var node_ofs) (i64 2)) (cast u8 (& (>> (var root_gt) (u32 16)) (u32 255))))
+          (slice_set buf (add (var node_ofs) (i64 3)) (cast u8 (& (>> (var root_gt) (u32 24)) (u32 255))))
+
+          (slice_set buf (add (var node_ofs) (i64 32)) (cast u8 (& (var new_root_sk) (u32 255))))
+          (slice_set buf (add (var node_ofs) (i64 33)) (cast u8 (& (>> (var new_root_sk) (u32 8)) (u32 255))))
+          (slice_set buf (add (var node_ofs) (i64 34)) (cast u8 (& (>> (var new_root_sk) (u32 16)) (u32 255))))
+          (slice_set buf (add (var node_ofs) (i64 35)) (cast u8 (& (>> (var new_root_sk) (u32 24)) (u32 255))))
+
+          (let mt_u32 u32 (cast u32 (var moves_to)))
+          (slice_set buf (add (var node_ofs) (i64 64)) (cast u8 (& (var mt_u32) (u32 255))))
+          (slice_set buf (add (var node_ofs) (i64 65)) (cast u8 (& (>> (var mt_u32) (u32 8)) (u32 255))))
+          (slice_set buf (add (var node_ofs) (i64 66)) (cast u8 (& (>> (var mt_u32) (u32 16)) (u32 255))))
+          (slice_set buf (add (var node_ofs) (i64 67)) (cast u8 (& (>> (var mt_u32) (u32 24)) (u32 255))))
+
+          (ret (call "fn:set_entry_split_child"
+                     (var buf) (var cur_used) (var node_ofs) (i64 0) (var moves_to) (add (var depth) (i32 1))
+                     (var key) (var key_hash) (var key_tag_size) (var val_type) (var val_payload)
+                     (var val_len) (var align_bytes) (var has_payload) (var is_append)))))
+
+      (ret (call "fn:set_entry_split_child"
+                 (var buf) (var cur_used) (var parent_ofs) (var i_in_parent) (var node_ofs) (var depth)
+                 (var key) (var key_hash) (var key_tag_size) (var val_type) (var val_payload)
+                 (var val_len) (var align_bytes) (var has_payload) (var is_append)))))
+
+  ; Private read-only descent loop for set_entry (0 writes before terminal tail-call -> fast Z3 proof!)
+  (fn "fn:set_entry_loop"
+    (name "set_entry_loop")
+    (export_c false)
+    (vis private)
+    (params
+      (buf (mut_slice u8))
+      (used_size i64)
+      (start_node_ofs i64)
+      (start_parent_ofs i64)
+      (start_i_in_parent i64)
+      (start_depth i32)
+      (key (slice u8))
+      (key_hash u32)
+      (key_tag_size i64)
+      (val_type u8)
+      (val_payload (slice u8))
+      (val_len i64)
+      (align_bytes i64)
+      (has_payload bool)
+      (is_append bool))
+    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (effects read_mem write_mem)
+    (requires
+      (and (gte (var used_size) (i64 96))
+      (and (lte (var used_size) (slice_len (var buf)))
+      (and (gte (var start_node_ofs) (i64 0))
+      (and (lte (var start_node_ofs) (sub (var used_size) (i64 96)))
+      (and (or (eq (var start_parent_ofs) (i64 -1))
+               (and (gte (var start_parent_ofs) (i64 0))
+                    (lte (var start_parent_ofs) (sub (var used_size) (i64 96)))))
+      (and (gte (var start_depth) (i32 0))
+      (and (lte (var start_depth) (i32 13))
+      (and (gte (var val_len) (i64 0))
+      (and (lte (var val_len) (i64 4294967295))
+      (and (gte (var align_bytes) (i64 1))
+      (and (lte (var align_bytes) (i64 16))
+      (and (eq (& (var align_bytes) (sub (var align_bytes) (i64 1))) (i64 0))
+      (and (gte (var key_tag_size) (i64 0))
+      (and (lte (var key_tag_size) (i64 4))
+      (and (lte (slice_len (var key)) (i64 1073741822))
+      (and (or (var is_append) (gte (var key_tag_size) (i64 1)))
+           (or (not (var has_payload)) (gte (slice_len (var val_payload)) (var val_len))))))))))))))))))))
+    (body
+      (let key_len i64 (slice_len (var key)))
+      (let parent_ofs i64 (var start_parent_ofs))
+      (let i_in_parent i64 (var start_i_in_parent))
+      (let node_ofs i64 (var start_node_ofs))
+      (let depth i32 (var start_depth))
+
+      (while (lte (var depth) (i32 12))
+        (invariant (and (gte (var depth) (i32 0))
+                        (and (lte (var depth) (i32 13))
+                             (and (gte (var node_ofs) (i64 0))
+                                  (or (eq (var parent_ofs) (i64 -1))
+                                      (and (gte (var parent_ofs) (i64 0))
+                                           (lte (var parent_ofs) (sub (var used_size) (i64 96)))))))))
+        (decreases (sub (i32 13) (var depth)))
+        (body
+          (if (gt (var node_ofs) (sub (var used_size) (i64 96)))
+            (then
+              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -5)))))
+          (let sk_ofs i64 (add (var node_ofs) (i64 32)))
+          (let nsk0 u32 (cast u32 (slice_index (var buf) (var sk_ofs))))
+          (let nsk1 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 1)))))
+          (let nsk2 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 2)))))
+          (let nsk3 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 3)))))
+          (let node_sk u32 (call "nw::fn:pack_u32_le" (var nsk0) (var nsk1) (var nsk2) (var nsk3)))
+          (let count i64 (cast i64 (call "nl::fn:unpack_node_key_count" (var node_sk))))
+
+          (if (gte (var count) (i64 7))
+            (then
+              (ret (call "fn:set_entry_split_node"
+                         (var buf) (var used_size) (var parent_ofs) (var i_in_parent)
+                         (var node_ofs) (var node_sk) (var depth)
+                         (var key) (var key_hash) (var key_tag_size) (var val_type) (var val_payload)
+                         (var val_len) (var align_bytes) (var has_payload) (var is_append)))))
+
+          ; Lower-bound hash scan
+          (let i i64 (i64 0))
+          (let scan_flag i64 (i64 1))
+          (while (and (eq (var scan_flag) (i64 1)) (lt (var i) (var count)))
+            (invariant (and (gte (var i) (i64 0))
+                            (and (lte (var i) (var count))
+                                 (and (gte (var scan_flag) (i64 0)) (lte (var scan_flag) (i64 1))))))
+            (decreases (add (mul (sub (var count) (var i)) (i64 2)) (var scan_flag)))
+            (body
+              (let sh_ofs i64 (add (add (var node_ofs) (i64 4)) (mul (var i) (i64 4))))
+              (let sh0 u32 (cast u32 (slice_index (var buf) (var sh_ofs))))
+              (let sh1 u32 (cast u32 (slice_index (var buf) (add (var sh_ofs) (i64 1)))))
+              (let sh2 u32 (cast u32 (slice_index (var buf) (add (var sh_ofs) (i64 2)))))
+              (let sh3 u32 (cast u32 (slice_index (var buf) (add (var sh_ofs) (i64 3)))))
+              (if (lt (call "nw::fn:pack_u32_le" (var sh0) (var sh1) (var sh2) (var sh3)) (var key_hash))
+                (then
+                  (set i (add (var i) (i64 1))))
+                (else
+                  (set scan_flag (i64 0))))))
+
+          ; Hash-collision key probe
+          (let probe_flag i64 (i64 1))
+          (while (and (eq (var probe_flag) (i64 1)) (lt (var i) (var count)))
+            (invariant (and (gte (var i) (i64 0))
+                            (and (lte (var i) (var count))
+                                 (and (gte (var probe_flag) (i64 0)) (lte (var probe_flag) (i64 1))))))
+            (decreases (add (mul (sub (var count) (var i)) (i64 2)) (var probe_flag)))
+            (body
+              (let ph_ofs i64 (add (add (var node_ofs) (i64 4)) (mul (var i) (i64 4))))
+              (let ph0 u32 (cast u32 (slice_index (var buf) (var ph_ofs))))
+              (let ph1 u32 (cast u32 (slice_index (var buf) (add (var ph_ofs) (i64 1)))))
+              (let ph2 u32 (cast u32 (slice_index (var buf) (add (var ph_ofs) (i64 2)))))
+              (let ph3 u32 (cast u32 (slice_index (var buf) (add (var ph_ofs) (i64 3)))))
+              (if (neq (call "nw::fn:pack_u32_le" (var ph0) (var ph1) (var ph2) (var ph3)) (var key_hash))
+                (then
+                  (set probe_flag (i64 0)))
+                (else
+                  (let pkv_ofs i64 (add (add (var node_ofs) (i64 36)) (mul (var i) (i64 4))))
+                  (let pk0 u32 (cast u32 (slice_index (var buf) (var pkv_ofs))))
+                  (let pk1 u32 (cast u32 (slice_index (var buf) (add (var pkv_ofs) (i64 1)))))
+                  (let pk2 u32 (cast u32 (slice_index (var buf) (add (var pkv_ofs) (i64 2)))))
+                  (let pk3 u32 (cast u32 (slice_index (var buf) (add (var pkv_ofs) (i64 3)))))
+                  (let vo_i i64 (cast i64 (call "nw::fn:pack_u32_le" (var pk0) (var pk1) (var pk2) (var pk3))))
+                  (if (var is_append)
+                    (then
+                      (ret (call "fn:set_entry_overwrite_or_append"
+                                 (var buf) (var used_size) (var node_ofs) (var i) (var vo_i)
+                                 (var key) (var key_tag_size) (var val_type) (var val_payload)
+                                 (var val_len) (var align_bytes) (var has_payload) (var is_append)))))
+                  (if (or (lt (var vo_i) (i64 0)) (gte (var vo_i) (var used_size)))
+                    (then
+                      (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -10)))))
+                  (let k_first u8 (slice_index (var buf) (var vo_i)))
+                  (let k_tb i64 (add (cast i64 (& (cast u32 (var k_first)) (u32 3))) (i64 1)))
+                  (if (gt (var k_tb) (sub (var used_size) (var vo_i)))
+                    (then
+                      (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -10)))))
+                  (let k_raw u32 (cast u32 (var k_first)))
+                  (let kb i64 (i64 1))
+                  (while (lt (var kb) (var k_tb))
+                    (invariant (and (gte (var kb) (i64 1)) (lte (var kb) (var k_tb))))
+                    (decreases (sub (var k_tb) (var kb)))
+                    (body
+                      (let kbv u32 (cast u32 (slice_index (var buf) (add (var vo_i) (var kb)))))
+                      (set k_raw (| (var k_raw) (<< (var kbv) (cast u32 (mul (var kb) (i64 8))))))
+                      (set kb (add (var kb) (i64 1)))))
+                  (let k_len32 u32 (>> (var k_raw) (u32 2)))
+                  (let k_ofs i64 (add (var vo_i) (var k_tb)))
+                  (let k_len64 i64 (cast i64 (var k_len32)))
+                  (if (or (lt (var k_len64) (i64 1))
+                          (gt (var k_len64) (sub (var used_size) (var k_ofs))))
+                    (then
+                      (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -10)))))
+                  (let ex_len i64 (sub (var k_len64) (i64 1)))
+                  (let cmin i64 (var ex_len))
+                  (if (lt (var key_len) (var cmin))
+                    (then
+                      (set cmin (var key_len))))
+                  (let k_end i64 (add (var k_ofs) (var cmin)))
+                  (let k_cur i64 (var k_ofs))
+                  (let kcmp i32 (i32 0))
+                  (let cj i64 (i64 0))
+                  (let c_active i64 (i64 1))
+                  (while (and (eq (var c_active) (i64 1))
+                              (and (lt (var k_cur) (var k_end))
+                                   (and (lt (var k_cur) (var used_size))
+                                        (lt (var cj) (var cmin)))))
+                    (invariant (and (gte (var k_cur) (var k_ofs))
+                                    (and (lte (var k_cur) (var k_end))
+                                         (and (lte (var k_cur) (var used_size))
+                                              (and (gte (var cj) (i64 0))
+                                                   (and (lte (var cj) (var cmin))
+                                                        (and (gte (var c_active) (i64 0)) (lte (var c_active) (i64 1)))))))))
+                    (decreases (add (mul (sub (var cmin) (var cj)) (i64 2)) (var c_active)))
+                    (body
+                      (let ca u32 (cast u32 (slice_index (var buf) (var k_cur))))
+                      (let cb u32 (cast u32 (slice_index (var key) (var cj))))
+                      (if (neq (var ca) (var cb))
+                        (then
+                          (if (lt (var ca) (var cb))
+                            (then
+                              (set kcmp (i32 -1)))
+                            (else
+                              (set kcmp (i32 1))))
+                          (set c_active (i64 0)))
+                        (else
+                          (set k_cur (add (var k_cur) (i64 1)))
+                          (set cj (add (var cj) (i64 1)))))))
+                  (if (eq (var c_active) (i64 1))
+                    (then
+                      (if (lt (var ex_len) (var key_len))
+                        (then
+                          (set kcmp (i32 -1)))
+                        (else
+                          (if (gt (var ex_len) (var key_len))
+                            (then
+                              (set kcmp (i32 1))))))))
+                  (if (eq (var kcmp) (i32 0))
+                    (then
+                      (ret (call "fn:set_entry_overwrite_or_append"
+                                 (var buf) (var used_size) (var node_ofs) (var i)
+                                 (add (var k_ofs) (var k_len64))
+                                 (var key) (var key_tag_size) (var val_type) (var val_payload)
+                                 (var val_len) (var align_bytes) (var has_payload) (var is_append)))))
+                  (if (lt (var kcmp) (i32 0))
+                    (then
+                      (set i (add (var i) (i64 1))))
+                    (else
+                      (set probe_flag (i64 0))))))))
+
+          ; Descend to child if internal node, else insert leaf
+          (let dc0_0 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 64)))))
+          (let dc0_1 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 65)))))
+          (let dc0_2 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 66)))))
+          (let dc0_3 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 67)))))
+          (if (eq (call "nw::fn:pack_u32_le" (var dc0_0) (var dc0_1) (var dc0_2) (var dc0_3)) (u32 0))
+            (then
+              (ret (call "fn:set_entry_insert_leaf"
+                         (var buf) (var used_size) (var node_ofs) (var count) (var i)
+                         (var key) (var key_hash) (var key_tag_size) (var val_type) (var val_payload)
+                         (var val_len) (var align_bytes) (var has_payload) (var is_append) (bool false)))))
+          (let dci_ofs i64 (add (add (var node_ofs) (i64 64)) (mul (var i) (i64 4))))
+          (let dci0 u32 (cast u32 (slice_index (var buf) (var dci_ofs))))
+          (let dci1 u32 (cast u32 (slice_index (var buf) (add (var dci_ofs) (i64 1)))))
+          (let dci2 u32 (cast u32 (slice_index (var buf) (add (var dci_ofs) (i64 2)))))
+          (let dci3 u32 (cast u32 (slice_index (var buf) (add (var dci_ofs) (i64 3)))))
+          (let next_child u32 (call "nw::fn:pack_u32_le" (var dci0) (var dci1) (var dci2) (var dci3)))
+          (if (eq (var next_child) (u32 0))
+            (then
+              (ret (call "fn:set_entry_insert_leaf"
+                         (var buf) (var used_size) (var node_ofs) (var count) (var i)
+                         (var key) (var key_hash) (var key_tag_size) (var val_type) (var val_payload)
+                         (var val_len) (var align_bytes) (var has_payload) (var is_append) (bool false)))))
+          (set parent_ofs (var node_ofs))
+          (set i_in_parent (var i))
+          (set node_ofs (cast i64 (var next_child)))
+          (set depth (add (var depth) (i32 1)))))
+
+      (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -4)))))
+
+  ; Verified B-tree object/append writer matching Buffer::set_impl bit-for-bit.
+  (fn "fn:lite3_telos_set_entry"
+    (name "lite3_telos_set_entry")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:255" "sha256:539b68feaabf06651cafa36f2b821c21e6bada0536d677ef9f8afd91edf368bb" "lite3cpp::Buffer::set_impl")
+    (params
+      (buf (mut_slice u8))
+      (used_size i64)
+      (root_ofs i64)
+      (key (slice u8))
+      (key_hash u32)
+      (val_type u8)
+      (val_payload (slice u8))
+      (val_len i64)
+      (align_bytes i64)
+      (has_payload bool)
+      (is_append bool)
+      (bump_gen bool)
+      (start_node_ofs i64)
+      (start_parent_ofs i64)
+      (start_i_in_parent i64)
+      (start_depth i32))
+    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (effects read_mem write_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (or (lt (var align_bytes) (i64 1))
+              (or (gt (var align_bytes) (i64 16))
+                  (neq (& (var align_bytes) (sub (var align_bytes) (i64 1))) (i64 0))))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -1)))))
+      (if (or (lt (var used_size) (i64 96))
+              (or (gt (var used_size) (var buf_len))
+                  (or (lt (var root_ofs) (i64 0))
+                      (gt (var root_ofs) (sub (var used_size) (i64 96))))))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -2)))))
+      (if (or (lt (var start_node_ofs) (i64 0))
+              (gt (var start_node_ofs) (sub (var used_size) (i64 96))))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -5)))))
+      (if (and (neq (var start_parent_ofs) (i64 -1))
+               (or (lt (var start_parent_ofs) (i64 0))
+                   (gt (var start_parent_ofs) (sub (var used_size) (i64 96)))))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -6)))))
+      (if (or (lt (var start_depth) (i32 0)) (gt (var start_depth) (i32 13)))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -4)))))
+      (let key_len i64 (slice_len (var key)))
+      (if (gt (var key_len) (i64 1073741822))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -3)))))
+      (if (or (lt (var val_len) (i64 0)) (gt (var val_len) (i64 4294967295)))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -8)))))
+      (if (and (var has_payload) (lt (slice_len (var val_payload)) (var val_len)))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -14)))))
+
+      (if (var bump_gen)
+        (then
+          (let r0 u32 (cast u32 (slice_index (var buf) (i64 0))))
+          (let r1 u32 (cast u32 (slice_index (var buf) (i64 1))))
+          (let r2 u32 (cast u32 (slice_index (var buf) (i64 2))))
+          (let r3 u32 (cast u32 (slice_index (var buf) (i64 3))))
+          (let rgt u32 (call "nw::fn:pack_u32_le" (var r0) (var r1) (var r2) (var r3)))
+          (let rngt u32 (call "nw::fn:pack_gen_type"
+                              (add (call "nl::fn:unpack_node_gen" (var rgt)) (u32 1))
+                              (call "nl::fn:unpack_node_type" (var rgt))))
+          (let t0 u32 (cast u32 (slice_index (var buf) (var root_ofs))))
+          (let t1 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 1)))))
+          (let t2 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 2)))))
+          (let t3 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 3)))))
+          (let tgt u32 (call "nw::fn:pack_u32_le" (var t0) (var t1) (var t2) (var t3)))
+          (let tngt u32 (call "nw::fn:pack_gen_type"
+                              (add (call "nl::fn:unpack_node_gen" (var tgt)) (u32 1))
+                              (call "nl::fn:unpack_node_type" (var tgt))))
+          (slice_set buf (i64 0) (cast u8 (& (var rngt) (u32 255))))
+          (slice_set buf (i64 1) (cast u8 (& (>> (var rngt) (u32 8)) (u32 255))))
+          (slice_set buf (i64 2) (cast u8 (& (>> (var rngt) (u32 16)) (u32 255))))
+          (slice_set buf (i64 3) (cast u8 (& (>> (var rngt) (u32 24)) (u32 255))))
+          (if (neq (var root_ofs) (i64 0))
+            (then
+              (slice_set buf (var root_ofs) (cast u8 (& (var tngt) (u32 255))))
+              (slice_set buf (add (var root_ofs) (i64 1)) (cast u8 (& (>> (var tngt) (u32 8)) (u32 255))))
+              (slice_set buf (add (var root_ofs) (i64 2)) (cast u8 (& (>> (var tngt) (u32 16)) (u32 255))))
+              (slice_set buf (add (var root_ofs) (i64 3)) (cast u8 (& (>> (var tngt) (u32 24)) (u32 255))))))))
+
+      (let key_tag_size i64 (i64 0))
+      (if (not (var is_append))
+        (then
+          (set key_tag_size (cast i64 (call "kt::fn:lite3_telos_key_tag_byte_count" (cast u64 (add (var key_len) (i64 1))))))))
+
+      (ret (call "fn:set_entry_loop"
+                 (var buf) (var used_size) (var start_node_ofs) (var start_parent_ofs)
+                 (var start_i_in_parent) (var start_depth)
+                 (var key) (var key_hash) (var key_tag_size) (var val_type) (var val_payload)
+                 (var val_len) (var align_bytes) (var has_payload) (var is_append)))))
+
+  ; Private terminal helper: append value at rightmost leaf slot kc and update array root size.
+  (fn "fn:arr_append_write_leaf"
+    (name "arr_append_write_leaf")
+    (export_c false)
+    (vis private)
+    (params
+      (buf (mut_slice u8))
+      (cur_used i64)
+      (root_ofs i64)
+      (node_ofs i64)
+      (kc i64)
+      (new_index u32)
+      (val_type u8)
+      (val_payload (slice u8))
+      (val_len i64)
+      (has_payload bool))
+    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (effects read_mem write_mem)
+    (requires
+      (and (gte (var cur_used) (i64 96))
+      (and (lte (var cur_used) (slice_len (var buf)))
+      (and (gte (var root_ofs) (i64 0))
+      (and (lte (var root_ofs) (sub (var cur_used) (i64 96)))
+      (and (gte (var node_ofs) (i64 0))
+      (and (lte (var node_ofs) (sub (var cur_used) (i64 96)))
+      (and (gte (var kc) (i64 0))
+      (and (lt (var kc) (i64 7))
+      (and (gte (var val_len) (i64 0))
+      (and (lte (var val_len) (i64 4294967295))
+           (or (not (var has_payload)) (gte (slice_len (var val_payload)) (var val_len))))))))))))))
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (let vt u32 (cast u32 (var val_type)))
+      (let vlen i64 (call "fn:calc_val_total_len" (var vt) (var val_len)))
+      (if (gt (var cur_used) (i64 4294967295))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+      (let start i64 (var cur_used))
+      (let new_used i64 (add (var start) (var vlen)))
+      (if (gt (var new_used) (var buf_len))
+        (then
+          (ret (ok (struct "Lite3TelosWriteRes") i32
+                   (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var vlen) (i64 -1) (i64 0) (i32 0))))))
+
+      ; Read node.size_kc and root.size_kc BEFORE any slice_set!
+      (let sk_ofs i64 (add (var node_ofs) (i64 32)))
+      (let sk0 u32 (cast u32 (slice_index (var buf) (var sk_ofs))))
+      (let sk1 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 1)))))
+      (let sk2 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 2)))))
+      (let sk3 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 3)))))
+      (let old_sk u32 (call "nw::fn:pack_u32_le" (var sk0) (var sk1) (var sk2) (var sk3)))
+      (let new_sk u32 (| (& (var old_sk) (u32 4294967288)) (& (cast u32 (add (var kc) (i64 1))) (u32 7))))
+
+      (let rsk_ofs i64 (add (var root_ofs) (i64 32)))
+      (let rsk0 u32 (cast u32 (slice_index (var buf) (var rsk_ofs))))
+      (let rsk1 u32 (cast u32 (slice_index (var buf) (add (var rsk_ofs) (i64 1)))))
+      (let rsk2 u32 (cast u32 (slice_index (var buf) (add (var rsk_ofs) (i64 2)))))
+      (let rsk3 u32 (cast u32 (slice_index (var buf) (add (var rsk_ofs) (i64 3)))))
+      (let old_rsk u32 (call "nw::fn:pack_u32_le" (var rsk0) (var rsk1) (var rsk2) (var rsk3)))
+      (let next_sz u32 (add (var new_index) (u32 1)))
+      (let base_rsk u32 (var old_rsk))
+      (if (eq (var root_ofs) (var node_ofs))
+        (then
+          (set base_rsk (var new_sk))))
+      (let new_rsk u32 (| (& (var base_rsk) (u32 63)) (& (<< (var next_sz) (u32 6)) (u32 4294967232))))
+
+      ; node.hashes[kc] = new_index, node.kv_ofs[kc] = start
+      (let kc_bytes i64 (mul (var kc) (i64 4)))
+      (let h_ofs i64 (add (add (var node_ofs) (i64 4)) (var kc_bytes)))
+      (slice_set buf (var h_ofs) (cast u8 (& (var new_index) (u32 255))))
+      (slice_set buf (add (var h_ofs) (i64 1)) (cast u8 (& (>> (var new_index) (u32 8)) (u32 255))))
+      (slice_set buf (add (var h_ofs) (i64 2)) (cast u8 (& (>> (var new_index) (u32 16)) (u32 255))))
+      (slice_set buf (add (var h_ofs) (i64 3)) (cast u8 (& (>> (var new_index) (u32 24)) (u32 255))))
+
+      (let kv_ofs_pos i64 (add (add (var node_ofs) (i64 36)) (var kc_bytes)))
+      (let start_u32 u32 (cast u32 (var start)))
+      (slice_set buf (var kv_ofs_pos) (cast u8 (& (var start_u32) (u32 255))))
+      (slice_set buf (add (var kv_ofs_pos) (i64 1)) (cast u8 (& (>> (var start_u32) (u32 8)) (u32 255))))
+      (slice_set buf (add (var kv_ofs_pos) (i64 2)) (cast u8 (& (>> (var start_u32) (u32 16)) (u32 255))))
+      (slice_set buf (add (var kv_ofs_pos) (i64 3)) (cast u8 (& (>> (var start_u32) (u32 24)) (u32 255))))
+
+      ; Write node.size_kc and root.size_kc
+      (slice_set buf (var sk_ofs) (cast u8 (& (var new_sk) (u32 255))))
+      (slice_set buf (add (var sk_ofs) (i64 1)) (cast u8 (& (>> (var new_sk) (u32 8)) (u32 255))))
+      (slice_set buf (add (var sk_ofs) (i64 2)) (cast u8 (& (>> (var new_sk) (u32 16)) (u32 255))))
+      (slice_set buf (add (var sk_ofs) (i64 3)) (cast u8 (& (>> (var new_sk) (u32 24)) (u32 255))))
+
+      (slice_set buf (var rsk_ofs) (cast u8 (& (var new_rsk) (u32 255))))
+      (slice_set buf (add (var rsk_ofs) (i64 1)) (cast u8 (& (>> (var new_rsk) (u32 8)) (u32 255))))
+      (slice_set buf (add (var rsk_ofs) (i64 2)) (cast u8 (& (>> (var new_rsk) (u32 16)) (u32 255))))
+      (slice_set buf (add (var rsk_ofs) (i64 3)) (cast u8 (& (>> (var new_rsk) (u32 24)) (u32 255))))
+
+      (ret (call "fn:write_val_and_key_tag"
+                 (var buf) (var start) (i64 0) (i64 0) (var start) (var new_used)
+                 (var val_type) (var val_payload) (var val_len) (var has_payload) (bool true)))))
+
+  ; Private rightmost-descent mutation loop for arr_append_entry (post-root, parent_ofs >= 0 always!)
+  (fn "fn:arr_append_loop"
+    (name "arr_append_loop")
+    (export_c false)
+    (vis private)
+    (params
+      (buf (mut_slice u8))
+      (used_size i64)
+      (root_ofs i64)
+      (init_parent_ofs i64)
+      (init_node_ofs i64)
+      (init_depth i32)
+      (new_index u32)
+      (val_type u8)
+      (val_payload (slice u8))
+      (val_len i64)
+      (has_payload bool))
+    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (effects read_mem write_mem)
+    (requires
+      (and (gte (var used_size) (i64 96))
+      (and (lte (var used_size) (slice_len (var buf)))
+      (and (gte (var root_ofs) (i64 0))
+      (and (lte (var root_ofs) (sub (var used_size) (i64 96)))
+      (and (gte (var init_parent_ofs) (i64 0))
+      (and (lte (var init_parent_ofs) (sub (var used_size) (i64 96)))
+      (and (gte (var init_node_ofs) (i64 0))
+      (and (gte (var init_depth) (i32 0))
+      (and (lte (var init_depth) (i32 1))
+      (and (gte (var val_len) (i64 0))
+      (and (lte (var val_len) (i64 4294967295))
+           (or (not (var has_payload)) (gte (slice_len (var val_payload)) (var val_len)))))))))))))))
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (let cur_used i64 (var used_size))
+      (let parent_ofs i64 (var init_parent_ofs))
+      (let node_ofs i64 (var init_node_ofs))
+      (let depth i32 (var init_depth))
+      (let step i32 (i32 0))
+
+      (while (lt (var step) (i32 28))
+        (invariant (and (gte (var step) (i32 0))
+                        (and (lte (var step) (i32 28))
+                             (and (gte (var depth) (i32 0))
+                                  (and (lte (var depth) (add (var step) (i32 1)))
+                                       (and (gte (var cur_used) (i64 96))
+                                            (and (lte (var cur_used) (var buf_len))
+                                                 (and (gte (var node_ofs) (i64 0))
+                                                      (and (lte (var root_ofs) (sub (var cur_used) (i64 96)))
+                                                           (and (gte (var parent_ofs) (i64 0))
+                                                                (lte (var parent_ofs) (sub (var cur_used) (i64 96)))))))))))))
+        (decreases (sub (i32 28) (var step)))
+        (body
+          (if (gt (var node_ofs) (sub (var cur_used) (i64 96)))
+            (then
+              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -5)))))
+          (if (gt (var depth) (i32 11))
+            (then
+              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -4)))))
+
+          ; Read node header & child_ofs[0] BEFORE any slice_set
+          (let ng0 u32 (cast u32 (slice_index (var buf) (var node_ofs))))
+          (let ng1 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 1)))))
+          (let ng2 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 2)))))
+          (let ng3 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 3)))))
+          (let node_gt u32 (call "nw::fn:pack_u32_le" (var ng0) (var ng1) (var ng2) (var ng3)))
+          (let node_ty_u32 u32 (call "nl::fn:unpack_node_type" (var node_gt)))
+          (let bumped_gt u32 (call "nw::fn:pack_gen_type"
+                                   (add (call "nl::fn:unpack_node_gen" (var node_gt)) (u32 1))
+                                   (var node_ty_u32)))
+
+          (let sk_ofs i64 (add (var node_ofs) (i64 32)))
+          (let nsk0 u32 (cast u32 (slice_index (var buf) (var sk_ofs))))
+          (let nsk1 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 1)))))
+          (let nsk2 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 2)))))
+          (let nsk3 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 3)))))
+          (let node_sk u32 (call "nw::fn:pack_u32_le" (var nsk0) (var nsk1) (var nsk2) (var nsk3)))
+          (let kc i64 (cast i64 (call "nl::fn:unpack_node_key_count" (var node_sk))))
+
+          (let dc0_0 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 64)))))
+          (let dc0_1 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 65)))))
+          (let dc0_2 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 66)))))
+          (let dc0_3 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 67)))))
+          (let has_children bool (neq (call "nw::fn:pack_u32_le" (var dc0_0) (var dc0_1) (var dc0_2) (var dc0_3)) (u32 0)))
+
+          (if (gte (var kc) (i64 7))
+            (then
+              ; Read parent fields BEFORE any slice_set
+              (let psk_ofs i64 (add (var parent_ofs) (i64 32)))
+              (let psk0 u32 (cast u32 (slice_index (var buf) (var psk_ofs))))
+              (let psk1 u32 (cast u32 (slice_index (var buf) (add (var psk_ofs) (i64 1)))))
+              (let psk2 u32 (cast u32 (slice_index (var buf) (add (var psk_ofs) (i64 2)))))
+              (let psk3 u32 (cast u32 (slice_index (var buf) (add (var psk_ofs) (i64 3)))))
+              (let parent_sk u32 (call "nw::fn:pack_u32_le" (var psk0) (var psk1) (var psk2) (var psk3)))
+              (let parent_kc i64 (cast i64 (call "nl::fn:unpack_node_key_count" (var parent_sk))))
+              (if (gte (var parent_kc) (i64 7))
+                (then
+                  (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -6)))))
+              (let pch_ofs i64 (add (add (var parent_ofs) (i64 64)) (mul (var parent_kc) (i64 4))))
+              (let pc0 u32 (cast u32 (slice_index (var buf) (var pch_ofs))))
+              (let pc1 u32 (cast u32 (slice_index (var buf) (add (var pch_ofs) (i64 1)))))
+              (let pc2 u32 (cast u32 (slice_index (var buf) (add (var pch_ofs) (i64 2)))))
+              (let pc3 u32 (cast u32 (slice_index (var buf) (add (var pch_ofs) (i64 3)))))
+              (if (neq (cast i64 (call "nw::fn:pack_u32_le" (var pc0) (var pc1) (var pc2) (var pc3))) (var node_ofs))
+                (then
+                  (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -6)))))
+
+              (if (gt (var cur_used) (i64 4294966900))
+                (then
+                  (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+              (let pad_align i64 (call "nw::fn:align_pad_pow2" (var cur_used) (i64 4)))
+              (let split_req i64 (add (add (i64 96) (var pad_align)) (i64 128)))
+              (if (gt (var split_req) (sub (var buf_len) (var cur_used)))
+                (then
+                  (ret (ok (struct "Lite3TelosWriteRes") i32
+                           (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var split_req) (i64 -1) (i64 0) (i32 0))))))
+
+              ; Apply gen bump + padding + normal split
+              (slice_set buf (var node_ofs) (cast u8 (& (var bumped_gt) (u32 255))))
+              (slice_set buf (add (var node_ofs) (i64 1)) (cast u8 (& (>> (var bumped_gt) (u32 8)) (u32 255))))
+              (slice_set buf (add (var node_ofs) (i64 2)) (cast u8 (& (>> (var bumped_gt) (u32 16)) (u32 255))))
+              (slice_set buf (add (var node_ofs) (i64 3)) (cast u8 (& (>> (var bumped_gt) (u32 24)) (u32 255))))
+
+              (let pa i64 (i64 0))
+              (while (lt (var pa) (var pad_align))
+                (invariant (and (gte (var pa) (i64 0)) (lte (var pa) (var pad_align))))
+                (decreases (sub (var pad_align) (var pa)))
+                (body
+                  (slice_set buf (add (var cur_used) (var pa)) (cast u8 (u32 0)))
+                  (set pa (add (var pa) (i64 1)))))
+              (let sibling_ofs i64 (add (var cur_used) (var pad_align)))
+              (let next_used i64 (add (var sibling_ofs) (i64 96)))
+
+              (let zs i64 (i64 0))
+              (while (lt (var zs) (i64 96))
+                (invariant (and (gte (var zs) (i64 0)) (lte (var zs) (i64 96))))
+                (decreases (sub (i64 96) (var zs)))
+                (body
+                  (slice_set buf (add (var sibling_ofs) (var zs)) (cast u8 (u32 0)))
+                  (set zs (add (var zs) (i64 1)))))
+
+              (slice_copy (var buf) (var sibling_ofs) (var buf) (var node_ofs) (i64 4))
+              (slice_copy (var buf) (add (var sibling_ofs) (i64 4))
+                          (var buf) (add (var node_ofs) (i64 20)) (i64 12))
+              (slice_copy (var buf) (add (var sibling_ofs) (i64 36))
+                          (var buf) (add (var node_ofs) (i64 52)) (i64 12))
+              (if (var has_children)
+                (then
+                  (slice_copy (var buf) (add (var sibling_ofs) (i64 64))
+                              (var buf) (add (var node_ofs) (i64 80)) (i64 16))))
+
+              (let sib_sk u32 (call "nw::fn:pack_size_kc" (u32 0) (u32 3)))
+              (slice_set buf (add (var sibling_ofs) (i64 32)) (cast u8 (& (var sib_sk) (u32 255))))
+              (slice_set buf (add (var sibling_ofs) (i64 33)) (cast u8 (& (>> (var sib_sk) (u32 8)) (u32 255))))
+              (slice_set buf (add (var sibling_ofs) (i64 34)) (cast u8 (& (>> (var sib_sk) (u32 16)) (u32 255))))
+              (slice_set buf (add (var sibling_ofs) (i64 35)) (cast u8 (& (>> (var sib_sk) (u32 24)) (u32 255))))
+
+              (let pkc_bytes i64 (mul (var parent_kc) (i64 4)))
+              (slice_copy (var buf) (add (add (var parent_ofs) (i64 4)) (var pkc_bytes))
+                          (var buf) (add (var node_ofs) (i64 16)) (i64 4))
+              (slice_copy (var buf) (add (add (var parent_ofs) (i64 36)) (var pkc_bytes))
+                          (var buf) (add (var node_ofs) (i64 48)) (i64 4))
+              (let sib_u32 u32 (cast u32 (var sibling_ofs)))
+              (let p_sib_pos i64 (add (add (var parent_ofs) (i64 68)) (var pkc_bytes)))
+              (slice_set buf (var p_sib_pos) (cast u8 (& (var sib_u32) (u32 255))))
+              (slice_set buf (add (var p_sib_pos) (i64 1)) (cast u8 (& (>> (var sib_u32) (u32 8)) (u32 255))))
+              (slice_set buf (add (var p_sib_pos) (i64 2)) (cast u8 (& (>> (var sib_u32) (u32 16)) (u32 255))))
+              (slice_set buf (add (var p_sib_pos) (i64 3)) (cast u8 (& (>> (var sib_u32) (u32 24)) (u32 255))))
+
+              (let new_parent_sk u32 (call "nw::fn:pack_size_kc"
+                                           (call "nl::fn:unpack_node_size" (var parent_sk))
+                                           (cast u32 (add (var parent_kc) (i64 1)))))
+              (slice_set buf (var psk_ofs) (cast u8 (& (var new_parent_sk) (u32 255))))
+              (slice_set buf (add (var psk_ofs) (i64 1)) (cast u8 (& (>> (var new_parent_sk) (u32 8)) (u32 255))))
+              (slice_set buf (add (var psk_ofs) (i64 2)) (cast u8 (& (>> (var new_parent_sk) (u32 16)) (u32 255))))
+              (slice_set buf (add (var psk_ofs) (i64 3)) (cast u8 (& (>> (var new_parent_sk) (u32 24)) (u32 255))))
+
+              (let node_new_sk u32 (| (& (var node_sk) (u32 4294967288)) (u32 3)))
+              (slice_set buf (var sk_ofs) (cast u8 (& (var node_new_sk) (u32 255))))
+              (slice_set buf (add (var sk_ofs) (i64 1)) (cast u8 (& (>> (var node_new_sk) (u32 8)) (u32 255))))
+              (slice_set buf (add (var sk_ofs) (i64 2)) (cast u8 (& (>> (var node_new_sk) (u32 16)) (u32 255))))
+              (slice_set buf (add (var sk_ofs) (i64 3)) (cast u8 (& (>> (var node_new_sk) (u32 24)) (u32 255))))
+
+              (set cur_used (var next_used))
+              (set node_ofs (var sibling_ofs))
+              (set step (add (var step) (i32 1))))
+            (else
+              (let next_child u32 (u32 0))
+              (if (var has_children)
+                (then
+                  (let dck_ofs i64 (add (add (var node_ofs) (i64 64)) (mul (var kc) (i64 4))))
+                  (let dck0 u32 (cast u32 (slice_index (var buf) (var dck_ofs))))
+                  (let dck1 u32 (cast u32 (slice_index (var buf) (add (var dck_ofs) (i64 1)))))
+                  (let dck2 u32 (cast u32 (slice_index (var buf) (add (var dck_ofs) (i64 2)))))
+                  (let dck3 u32 (cast u32 (slice_index (var buf) (add (var dck_ofs) (i64 3)))))
+                  (set next_child (call "nw::fn:pack_u32_le" (var dck0) (var dck1) (var dck2) (var dck3)))))
+              (slice_set buf (var node_ofs) (cast u8 (& (var bumped_gt) (u32 255))))
+              (slice_set buf (add (var node_ofs) (i64 1)) (cast u8 (& (>> (var bumped_gt) (u32 8)) (u32 255))))
+              (slice_set buf (add (var node_ofs) (i64 2)) (cast u8 (& (>> (var bumped_gt) (u32 16)) (u32 255))))
+              (slice_set buf (add (var node_ofs) (i64 3)) (cast u8 (& (>> (var bumped_gt) (u32 24)) (u32 255))))
+              (if (eq (var next_child) (u32 0))
+                (then
+                  (ret (call "fn:arr_append_write_leaf"
+                             (var buf) (var cur_used) (var root_ofs) (var node_ofs)
+                             (var kc) (var new_index) (var val_type) (var val_payload)
+                             (var val_len) (var has_payload)))))
+              (set parent_ofs (var node_ofs))
+              (set node_ofs (cast i64 (var next_child)))
+              (set depth (add (var depth) (i32 1)))
+              (set step (add (var step) (i32 1)))))))
+
+      (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -4)))))
+
+  ; Private helper: handle root node (depth 0, optional root split), then tail-call arr_append_loop or leaf
+  (fn "fn:arr_append_from_root"
+    (name "arr_append_from_root")
+    (export_c false)
+    (vis private)
+    (params
+      (buf (mut_slice u8))
+      (used_size i64)
+      (root_ofs i64)
+      (new_index u32)
+      (val_type u8)
+      (val_payload (slice u8))
+      (val_len i64)
+      (has_payload bool))
+    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (effects read_mem write_mem)
+    (requires
+      (and (gte (var used_size) (i64 96))
+      (and (lte (var used_size) (slice_len (var buf)))
+      (and (gte (var root_ofs) (i64 0))
+      (and (lte (var root_ofs) (sub (var used_size) (i64 96)))
+      (and (gte (var val_len) (i64 0))
+      (and (lte (var val_len) (i64 4294967295))
+           (or (not (var has_payload)) (gte (slice_len (var val_payload)) (var val_len))))))))))
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (let ng0 u32 (cast u32 (slice_index (var buf) (var root_ofs))))
+      (let ng1 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 1)))))
+      (let ng2 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 2)))))
+      (let ng3 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 3)))))
+      (let root_gt u32 (call "nw::fn:pack_u32_le" (var ng0) (var ng1) (var ng2) (var ng3)))
+      (let root_ty_u32 u32 (call "nl::fn:unpack_node_type" (var root_gt)))
+      (let bumped_gt u32 (call "nw::fn:pack_gen_type"
+                               (add (call "nl::fn:unpack_node_gen" (var root_gt)) (u32 1))
+                               (var root_ty_u32)))
+
+      (let sk_ofs i64 (add (var root_ofs) (i64 32)))
+      (let nsk0 u32 (cast u32 (slice_index (var buf) (var sk_ofs))))
+      (let nsk1 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 1)))))
+      (let nsk2 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 2)))))
+      (let nsk3 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 3)))))
+      (let root_sk u32 (call "nw::fn:pack_u32_le" (var nsk0) (var nsk1) (var nsk2) (var nsk3)))
+      (let kc i64 (cast i64 (call "nl::fn:unpack_node_key_count" (var root_sk))))
+
+      (let dc0_0 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 64)))))
+      (let dc0_1 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 65)))))
+      (let dc0_2 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 66)))))
+      (let dc0_3 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 67)))))
+      (let has_children bool (neq (call "nw::fn:pack_u32_le" (var dc0_0) (var dc0_1) (var dc0_2) (var dc0_3)) (u32 0)))
+
+      (if (gte (var kc) (i64 7))
+        (then
+          (if (gt (var used_size) (i64 4294966900))
+            (then
+              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+          (let pad_align i64 (call "nw::fn:align_pad_pow2" (var used_size) (i64 4)))
+          (let split_req i64 (add (add (i64 192) (var pad_align)) (i64 128)))
+          (if (gt (var split_req) (sub (var buf_len) (var used_size)))
+            (then
+              (ret (ok (struct "Lite3TelosWriteRes") i32
+                       (struct_init "Lite3TelosWriteRes" (i32 1) (var used_size) (i64 0) (var split_req) (i64 -1) (i64 0) (i32 0))))))
+
+          (slice_set buf (var root_ofs) (cast u8 (& (var bumped_gt) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 1)) (cast u8 (& (>> (var bumped_gt) (u32 8)) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 2)) (cast u8 (& (>> (var bumped_gt) (u32 16)) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 3)) (cast u8 (& (>> (var bumped_gt) (u32 24)) (u32 255))))
+
+          (let pa i64 (i64 0))
+          (while (lt (var pa) (var pad_align))
+            (invariant (and (gte (var pa) (i64 0)) (lte (var pa) (var pad_align))))
+            (decreases (sub (var pad_align) (var pa)))
+            (body
+              (slice_set buf (add (var used_size) (var pa)) (cast u8 (u32 0)))
+              (set pa (add (var pa) (i64 1)))))
+
+          (let moves_to i64 (add (var used_size) (var pad_align)))
+          (let next_used i64 (add (var moves_to) (i64 96)))
+          (slice_copy (var buf) (var moves_to) (var buf) (var root_ofs) (i64 96))
+
+          (let new_root_gt u32 (call "nw::fn:pack_gen_type" (u32 1) (var root_ty_u32)))
+          (let new_root_sk u32 (call "nw::fn:pack_size_kc" (call "nl::fn:unpack_node_size" (var root_sk)) (u32 0)))
+          (let zr i64 (i64 0))
+          (while (lt (var zr) (i64 96))
+            (invariant (and (gte (var zr) (i64 0)) (lte (var zr) (i64 96))))
+            (decreases (sub (i64 96) (var zr)))
+            (body
+              (slice_set buf (add (var root_ofs) (var zr)) (cast u8 (u32 0)))
+              (set zr (add (var zr) (i64 1)))))
+          (slice_set buf (var root_ofs) (cast u8 (& (var new_root_gt) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 1)) (cast u8 (& (>> (var new_root_gt) (u32 8)) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 2)) (cast u8 (& (>> (var new_root_gt) (u32 16)) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 3)) (cast u8 (& (>> (var new_root_gt) (u32 24)) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 32)) (cast u8 (& (var new_root_sk) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 33)) (cast u8 (& (>> (var new_root_sk) (u32 8)) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 34)) (cast u8 (& (>> (var new_root_sk) (u32 16)) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 35)) (cast u8 (& (>> (var new_root_sk) (u32 24)) (u32 255))))
+          (let mt_u32 u32 (cast u32 (var moves_to)))
+          (slice_set buf (add (var root_ofs) (i64 64)) (cast u8 (& (var mt_u32) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 65)) (cast u8 (& (>> (var mt_u32) (u32 8)) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 66)) (cast u8 (& (>> (var mt_u32) (u32 16)) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 67)) (cast u8 (& (>> (var mt_u32) (u32 24)) (u32 255))))
+
+          (ret (call "fn:arr_append_loop"
+                     (var buf) (var next_used) (var root_ofs) (var root_ofs) (var moves_to)
+                     (i32 1) (var new_index) (var val_type) (var val_payload) (var val_len) (var has_payload)))))
+
+      (let next_child u32 (u32 0))
+      (if (var has_children)
+        (then
+          (let dck_ofs i64 (add (add (var root_ofs) (i64 64)) (mul (var kc) (i64 4))))
+          (let dck0 u32 (cast u32 (slice_index (var buf) (var dck_ofs))))
+          (let dck1 u32 (cast u32 (slice_index (var buf) (add (var dck_ofs) (i64 1)))))
+          (let dck2 u32 (cast u32 (slice_index (var buf) (add (var dck_ofs) (i64 2)))))
+          (let dck3 u32 (cast u32 (slice_index (var buf) (add (var dck_ofs) (i64 3)))))
+          (set next_child (call "nw::fn:pack_u32_le" (var dck0) (var dck1) (var dck2) (var dck3)))))
+      (slice_set buf (var root_ofs) (cast u8 (& (var bumped_gt) (u32 255))))
+      (slice_set buf (add (var root_ofs) (i64 1)) (cast u8 (& (>> (var bumped_gt) (u32 8)) (u32 255))))
+      (slice_set buf (add (var root_ofs) (i64 2)) (cast u8 (& (>> (var bumped_gt) (u32 16)) (u32 255))))
+      (slice_set buf (add (var root_ofs) (i64 3)) (cast u8 (& (>> (var bumped_gt) (u32 24)) (u32 255))))
+      (if (eq (var next_child) (u32 0))
+        (then
+          (ret (call "fn:arr_append_write_leaf"
+                     (var buf) (var used_size) (var root_ofs) (var root_ofs)
+                     (var kc) (var new_index) (var val_type) (var val_payload)
+                     (var val_len) (var has_payload)))))
+      (ret (call "fn:arr_append_loop"
+                 (var buf) (var used_size) (var root_ofs) (var root_ofs) (cast i64 (var next_child))
+                 (i32 1) (var new_index) (var val_type) (var val_payload) (var val_len) (var has_payload)))))
+
+  ; Verified rightmost-descent array append matching Buffer::arr_append_impl bit-for-bit.
+  (fn "fn:lite3_telos_arr_append_entry"
+    (name "lite3_telos_arr_append_entry")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:1377" "sha256:efeff4a29543d8df8482e34b58707f6d183b6d2372b31bf6f4982d9e9853ea08" "lite3cpp::Buffer::arr_append_impl")
+    (params
+      (buf (mut_slice u8))
+      (used_size i64)
+      (root_ofs i64)
+      (val_type u8)
+      (val_payload (slice u8))
+      (val_len i64)
+      (has_payload bool))
+    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (effects read_mem write_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (or (lt (var used_size) (i64 96))
+              (or (gt (var used_size) (var buf_len))
+                  (or (lt (var root_ofs) (i64 0))
+                      (gt (var root_ofs) (sub (var used_size) (i64 96))))))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -2)))))
+      (if (or (lt (var val_len) (i64 0)) (gt (var val_len) (i64 4294967295)))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -8)))))
+      (if (and (var has_payload) (lt (slice_len (var val_payload)) (var val_len)))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -14)))))
+
+      (let rt0 u32 (cast u32 (slice_index (var buf) (var root_ofs))))
+      (let rt1 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 1)))))
+      (let rt2 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 2)))))
+      (let rt3 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 3)))))
+      (let root_gt u32 (call "nw::fn:pack_u32_le" (var rt0) (var rt1) (var rt2) (var rt3)))
+      (if (neq (call "nl::fn:unpack_node_type" (var root_gt)) (u32 7))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -13)))))
+
+      (let rsk_ofs i64 (add (var root_ofs) (i64 32)))
+      (let rs0 u32 (cast u32 (slice_index (var buf) (var rsk_ofs))))
+      (let rs1 u32 (cast u32 (slice_index (var buf) (add (var rsk_ofs) (i64 1)))))
+      (let rs2 u32 (cast u32 (slice_index (var buf) (add (var rsk_ofs) (i64 2)))))
+      (let rs3 u32 (cast u32 (slice_index (var buf) (add (var rsk_ofs) (i64 3)))))
+      (let new_index u32 (call "nl::fn:unpack_node_size"
+                               (call "nw::fn:pack_u32_le" (var rs0) (var rs1) (var rs2) (var rs3))))
+
+      (let vlen i64 (call "fn:calc_val_total_len" (cast u32 (var val_type)) (var val_len)))
+
+      ; Atomic worst-case capacity pre-check (max 12 splits * 100B + 128B slack + vlen)
+      (let worst_req i64 (add (var vlen) (i64 1328)))
+      (if (gt (var worst_req) (sub (var buf_len) (var used_size)))
+        (then
+          (ret (ok (struct "Lite3TelosWriteRes") i32
+                   (struct_init "Lite3TelosWriteRes" (i32 1) (var used_size) (i64 0) (var worst_req) (i64 -1) (i64 0) (i32 0))))))
+
+      (ret (call "fn:arr_append_from_root"
+                 (var buf) (var used_size) (var root_ofs) (var new_index)
+                 (var val_type) (var val_payload) (var val_len) (var has_payload)))))
+
+  ; Private terminal helper: tombstone matched value and bump root/target generations
+  (fn "fn:erase_tombstone_at"
+    (name "erase_tombstone_at")
+    (export_c false)
+    (vis private)
+    (params (buf (mut_slice u8)) (used_size i64) (root_ofs i64) (val_ofs i64))
+    (ret (result bool i32))
+    (effects read_mem write_mem)
+    (requires
+      (and (gte (var used_size) (i64 96))
+      (and (lte (var used_size) (slice_len (var buf)))
+      (and (gte (var root_ofs) (i64 0))
+      (and (lte (var root_ofs) (sub (var used_size) (i64 96)))
+           (gte (var val_ofs) (i64 0)))))))
+    (body
+      (if (or (gte (var val_ofs) (var used_size))
+              (gte (cast u32 (slice_index (var buf) (var val_ofs))) (u32 8)))
+        (then
+          (ret (ok bool i32 (bool false)))))
+      (let r0 u32 (cast u32 (slice_index (var buf) (i64 0))))
+      (let r1 u32 (cast u32 (slice_index (var buf) (i64 1))))
+      (let r2 u32 (cast u32 (slice_index (var buf) (i64 2))))
+      (let r3 u32 (cast u32 (slice_index (var buf) (i64 3))))
+      (let rgt u32 (call "nw::fn:pack_u32_le" (var r0) (var r1) (var r2) (var r3)))
+      (let rngt u32 (call "nw::fn:pack_gen_type"
+                          (add (call "nl::fn:unpack_node_gen" (var rgt)) (u32 1))
+                          (call "nl::fn:unpack_node_type" (var rgt))))
+      (let t0 u32 (cast u32 (slice_index (var buf) (var root_ofs))))
+      (let t1 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 1)))))
+      (let t2 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 2)))))
+      (let t3 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 3)))))
+      (let tgt u32 (call "nw::fn:pack_u32_le" (var t0) (var t1) (var t2) (var t3)))
+      (let tngt u32 (call "nw::fn:pack_gen_type"
+                          (add (call "nl::fn:unpack_node_gen" (var tgt)) (u32 1))
+                          (call "nl::fn:unpack_node_type" (var tgt))))
+      (slice_set buf (var val_ofs) (cast u8 (u32 8)))
+      (slice_set buf (i64 0) (cast u8 (& (var rngt) (u32 255))))
+      (slice_set buf (i64 1) (cast u8 (& (>> (var rngt) (u32 8)) (u32 255))))
+      (slice_set buf (i64 2) (cast u8 (& (>> (var rngt) (u32 16)) (u32 255))))
+      (slice_set buf (i64 3) (cast u8 (& (>> (var rngt) (u32 24)) (u32 255))))
+      (if (neq (var root_ofs) (i64 0))
+        (then
+          (slice_set buf (var root_ofs) (cast u8 (& (var tngt) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 1)) (cast u8 (& (>> (var tngt) (u32 8)) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 2)) (cast u8 (& (>> (var tngt) (u32 16)) (u32 255))))
+          (slice_set buf (add (var root_ofs) (i64 3)) (cast u8 (& (>> (var tngt) (u32 24)) (u32 255))))))
+      (ret (ok bool i32 (bool true)))))
+
+  ; Verified B-tree key erase matching Buffer::erase bit-for-bit.
+  (fn "fn:lite3_telos_erase_key"
+    (name "lite3_telos_erase_key")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:1058" "sha256:be3d36f339db8031c1fa8067ee68099cf9317366f819f6bc7816967061dd526a" "lite3cpp::Buffer::erase")
+    (params (buf (mut_slice u8)) (used_size i64) (root_ofs i64) (key (slice u8)) (key_hash u32))
+    (ret (result bool i32))
+    (effects read_mem write_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (or (lt (var used_size) (i64 96))
+              (or (gt (var used_size) (var buf_len))
+                  (or (lt (var root_ofs) (i64 0))
+                      (gt (var root_ofs) (sub (var used_size) (i64 96))))))
+        (then
+          (ret (err bool i32 (i32 -2)))))
+      (let max_node_ofs i64 (sub (var used_size) (i64 96)))
+      (let key_len i64 (slice_len (var key)))
+      (let node_ofs i64 (var root_ofs))
+      (let depth i32 (i32 0))
+
+      (while (lt (var depth) (i32 10))
+        (invariant (and (gte (var depth) (i32 0))
+                        (and (lte (var depth) (i32 10))
+                             (and (gte (var node_ofs) (i64 0))
+                                  (lte (var node_ofs) (var max_node_ofs))))))
+        (decreases (sub (i32 10) (var depth)))
+        (body
+          (let ng0 u32 (cast u32 (slice_index (var buf) (var node_ofs))))
+          (let ng1 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 1)))))
+          (let ng2 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 2)))))
+          (let ng3 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 3)))))
+          (if (neq (call "nl::fn:unpack_node_type"
+                         (call "nw::fn:pack_u32_le" (var ng0) (var ng1) (var ng2) (var ng3)))
+                   (u32 6))
+            (then
+              (ret (ok bool i32 (bool false)))))
+
+          (let sk_ofs i64 (add (var node_ofs) (i64 32)))
+          (let s0 u32 (cast u32 (slice_index (var buf) (var sk_ofs))))
+          (let s1 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 1)))))
+          (let s2 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 2)))))
+          (let s3 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 3)))))
+          (let count i64 (cast i64 (call "nl::fn:unpack_node_key_count"
+                                         (call "nw::fn:pack_u32_le" (var s0) (var s1) (var s2) (var s3)))))
+
+          (let i i64 (i64 0))
+          (let scan_flag i64 (i64 1))
+          (while (and (eq (var scan_flag) (i64 1)) (lt (var i) (var count)))
+            (invariant (and (gte (var i) (i64 0))
+                            (and (lte (var i) (var count))
+                                 (and (gte (var scan_flag) (i64 0)) (lte (var scan_flag) (i64 1))))))
+            (decreases (add (mul (sub (var count) (var i)) (i64 2)) (var scan_flag)))
+            (body
+              (let h_ofs i64 (add (add (var node_ofs) (i64 4)) (mul (var i) (i64 4))))
+              (let h0 u32 (cast u32 (slice_index (var buf) (var h_ofs))))
+              (let h1 u32 (cast u32 (slice_index (var buf) (add (var h_ofs) (i64 1)))))
+              (let h2 u32 (cast u32 (slice_index (var buf) (add (var h_ofs) (i64 2)))))
+              (let h3 u32 (cast u32 (slice_index (var buf) (add (var h_ofs) (i64 3)))))
+              (if (lt (call "nw::fn:pack_u32_le" (var h0) (var h1) (var h2) (var h3)) (var key_hash))
+                (then
+                  (set i (add (var i) (i64 1))))
+                (else
+                  (set scan_flag (i64 0))))))
+
+          (let probe_flag i64 (i64 1))
+          (while (and (eq (var probe_flag) (i64 1)) (lt (var i) (var count)))
+            (invariant (and (gte (var i) (i64 0))
+                            (and (lte (var i) (var count))
+                                 (and (gte (var probe_flag) (i64 0)) (lte (var probe_flag) (i64 1))))))
+            (decreases (add (mul (sub (var count) (var i)) (i64 2)) (var probe_flag)))
+            (body
+              (let ph_ofs i64 (add (add (var node_ofs) (i64 4)) (mul (var i) (i64 4))))
+              (let ph0 u32 (cast u32 (slice_index (var buf) (var ph_ofs))))
+              (let ph1 u32 (cast u32 (slice_index (var buf) (add (var ph_ofs) (i64 1)))))
+              (let ph2 u32 (cast u32 (slice_index (var buf) (add (var ph_ofs) (i64 2)))))
+              (let ph3 u32 (cast u32 (slice_index (var buf) (add (var ph_ofs) (i64 3)))))
+              (if (neq (call "nw::fn:pack_u32_le" (var ph0) (var ph1) (var ph2) (var ph3)) (var key_hash))
+                (then
+                  (set probe_flag (i64 0)))
+                (else
+                  (let pkv_ofs i64 (add (add (var node_ofs) (i64 36)) (mul (var i) (i64 4))))
+                  (let pk0 u32 (cast u32 (slice_index (var buf) (var pkv_ofs))))
+                  (let pk1 u32 (cast u32 (slice_index (var buf) (add (var pkv_ofs) (i64 1)))))
+                  (let pk2 u32 (cast u32 (slice_index (var buf) (add (var pkv_ofs) (i64 2)))))
+                  (let pk3 u32 (cast u32 (slice_index (var buf) (add (var pkv_ofs) (i64 3)))))
+                  (let vo_i i64 (cast i64 (call "nw::fn:pack_u32_le" (var pk0) (var pk1) (var pk2) (var pk3))))
+                  (if (or (lt (var vo_i) (i64 0)) (gte (var vo_i) (var used_size)))
+                    (then
+                      (ret (ok bool i32 (bool false)))))
+                  (let k_first u8 (slice_index (var buf) (var vo_i)))
+                  (let k_tb i64 (add (cast i64 (& (cast u32 (var k_first)) (u32 3))) (i64 1)))
+                  (if (gt (var k_tb) (sub (var used_size) (var vo_i)))
+                    (then
+                      (ret (ok bool i32 (bool false)))))
+                  (let k_raw u32 (cast u32 (var k_first)))
+                  (let kb i64 (i64 1))
+                  (while (lt (var kb) (var k_tb))
+                    (invariant (and (gte (var kb) (i64 1)) (lte (var kb) (var k_tb))))
+                    (decreases (sub (var k_tb) (var kb)))
+                    (body
+                      (let kbv u32 (cast u32 (slice_index (var buf) (add (var vo_i) (var kb)))))
+                      (set k_raw (| (var k_raw) (<< (var kbv) (cast u32 (mul (var kb) (i64 8))))))
+                      (set kb (add (var kb) (i64 1)))))
+                  (let k_len32 u32 (>> (var k_raw) (u32 2)))
+                  (let k_ofs i64 (add (var vo_i) (var k_tb)))
+                  (let k_len64 i64 (cast i64 (var k_len32)))
+                  (if (or (lt (var k_len64) (i64 1))
+                          (gt (var k_len64) (sub (var used_size) (var k_ofs))))
+                    (then
+                      (ret (ok bool i32 (bool false)))))
+                  (let ex_len i64 (sub (var k_len64) (i64 1)))
+                  (let cmin i64 (var ex_len))
+                  (if (lt (var key_len) (var cmin))
+                    (then
+                      (set cmin (var key_len))))
+                  (let k_end i64 (add (var k_ofs) (var cmin)))
+                  (let k_cur i64 (var k_ofs))
+                  (let kcmp i32 (i32 0))
+                  (let cj i64 (i64 0))
+                  (let c_active i64 (i64 1))
+                  (while (and (eq (var c_active) (i64 1))
+                              (and (lt (var k_cur) (var k_end))
+                                   (and (lt (var k_cur) (var used_size))
+                                        (lt (var cj) (var cmin)))))
+                    (invariant (and (gte (var k_cur) (var k_ofs))
+                                    (and (lte (var k_cur) (var k_end))
+                                         (and (lte (var k_cur) (var used_size))
+                                              (and (gte (var cj) (i64 0))
+                                                   (and (lte (var cj) (var cmin))
+                                                        (and (gte (var c_active) (i64 0)) (lte (var c_active) (i64 1)))))))))
+                    (decreases (add (mul (sub (var cmin) (var cj)) (i64 2)) (var c_active)))
+                    (body
+                      (let ca u32 (cast u32 (slice_index (var buf) (var k_cur))))
+                      (let cb u32 (cast u32 (slice_index (var key) (var cj))))
+                      (if (neq (var ca) (var cb))
+                        (then
+                          (if (lt (var ca) (var cb))
+                            (then
+                              (set kcmp (i32 -1)))
+                            (else
+                              (set kcmp (i32 1))))
+                          (set c_active (i64 0)))
+                        (else
+                          (set k_cur (add (var k_cur) (i64 1)))
+                          (set cj (add (var cj) (i64 1)))))))
+                  (if (eq (var c_active) (i64 1))
+                    (then
+                      (if (lt (var ex_len) (var key_len))
+                        (then
+                          (set kcmp (i32 -1)))
+                        (else
+                          (if (gt (var ex_len) (var key_len))
+                            (then
+                              (set kcmp (i32 1))))))))
+                  (if (eq (var kcmp) (i32 0))
+                    (then
+                      (ret (call "fn:erase_tombstone_at"
+                                 (var buf) (var used_size) (var root_ofs)
+                                 (add (var k_ofs) (var k_len64))))))
+                  (if (lt (var kcmp) (i32 0))
+                    (then
+                      (set i (add (var i) (i64 1))))
+                    (else
+                      (set probe_flag (i64 0))))))))
+
+          (let c0_0 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 64)))))
+          (let c0_1 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 65)))))
+          (let c0_2 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 66)))))
+          (let c0_3 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 67)))))
+          (if (eq (call "nw::fn:pack_u32_le" (var c0_0) (var c0_1) (var c0_2) (var c0_3)) (u32 0))
+            (then
+              (ret (ok bool i32 (bool false)))))
+          (let ci_ofs i64 (add (add (var node_ofs) (i64 64)) (mul (var i) (i64 4))))
+          (let ci0 u32 (cast u32 (slice_index (var buf) (var ci_ofs))))
+          (let ci1 u32 (cast u32 (slice_index (var buf) (add (var ci_ofs) (i64 1)))))
+          (let ci2 u32 (cast u32 (slice_index (var buf) (add (var ci_ofs) (i64 2)))))
+          (let ci3 u32 (cast u32 (slice_index (var buf) (add (var ci_ofs) (i64 3)))))
+          (let next_u32 u32 (call "nw::fn:pack_u32_le" (var ci0) (var ci1) (var ci2) (var ci3)))
+          (if (eq (var next_u32) (u32 0))
+            (then
+              (ret (ok bool i32 (bool false)))))
+          (let next_ofs i64 (cast i64 (var next_u32)))
+          (if (gt (var next_ofs) (var max_node_ofs))
+            (then
+              (ret (ok bool i32 (bool false)))))
+          (if (gte (var depth) (i32 9))
+            (then
+              (ret (err bool i32 (i32 -4)))))
+          (set node_ofs (var next_ofs))
+          (set depth (add (var depth) (i32 1)))))
+      (ret (err bool i32 (i32 -4)))))
+
+  (test "test:val_len_null" (target "fn:calc_val_total_len") (args (u32 0) (i64 0)) (expect (i64 1)))
+  (test "test:val_len_bytes" (target "fn:calc_val_total_len") (args (u32 4) (i64 10)) (expect (i64 15)))
+  (test "test:val_len_str" (target "fn:calc_val_total_len") (args (u32 5) (i64 10)) (expect (i64 16))))

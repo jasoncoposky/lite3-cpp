@@ -25,6 +25,14 @@
     {
       "name": "lite3_btree_read",
       "path": "modules/lite3_btree_read.telos"
+    },
+    {
+      "name": "lite3_node_write",
+      "path": "modules/lite3_node_write.telos"
+    },
+    {
+      "name": "lite3_btree_write",
+      "path": "modules/lite3_btree_write.telos"
     }
   ],
   "schema_version": 1,

@@ -3,6 +3,7 @@
 #include "buffer.hpp"
 #include "buffer_view.hpp"
 #include "exception.hpp"
+#include "json.hpp"
 #include "lite3_legacy_oracle.hpp"
 #include "lite3_telos_shim.hpp"
 #include "node.hpp"
@@ -1061,6 +1062,478 @@ TEST(TelosDifferentialOracle, Wave2AdversarialCorruptionSafeRejection) {
         EXPECT_FALSE(telos_shim::find_arr(&dummy, over_max, 0, 0u).ok);
         EXPECT_FALSE(telos_shim::read_i64(&dummy, over_max, 0).has_value());
         EXPECT_FALSE(telos_shim::arr_size(&dummy, over_max, 0).has_value());
+    }
+}
+
+// ============================================================================
+// Wave 3 Differential Oracle: Verified Telos Writers vs Pure Legacy C++ Writer
+// ============================================================================
+
+void expect_wire_bit_exact(const Buffer& telos_buf,
+                           const legacy::BufferLegacy& leg_buf,
+                           const std::string& ctx) {
+    ASSERT_EQ(telos_buf.size(), leg_buf.size()) << ctx << " size mismatch";
+    if (telos_buf.size() > 0) {
+        const int cmp = std::memcmp(telos_buf.data(), leg_buf.data(), telos_buf.size());
+        if (cmp != 0) {
+            for (size_t i = 0; i < telos_buf.size(); ++i) {
+                if (telos_buf.data()[i] != leg_buf.data()[i]) {
+                    FAIL() << ctx << " wire byte mismatch at offset " << i
+                           << " (telos=0x" << std::hex << static_cast<int>(telos_buf.data()[i])
+                           << ", legacy=0x" << static_cast<int>(leg_buf.data()[i]) << std::dec
+                           << ", total_size=" << telos_buf.size() << ")";
+                }
+            }
+        }
+    }
+}
+
+TEST(TelosDifferentialOracle, Wave3ObjectAllTypesOverwritesAlignedAndSelfAliasing) {
+    Buffer tb;
+    legacy::BufferLegacy lb;
+    tb.init_object();
+    lb.init_object();
+    expect_wire_bit_exact(tb, lb, "init_object");
+
+    const double neg_zero = -0.0;
+    const double custom_nan = std::bit_cast<double>(0x7FF8000012345678ULL);
+    const std::string nul_str("abc\0def\0xyz", 11);
+    std::vector<std::byte> blob(64);
+    for (size_t i = 0; i < blob.size(); ++i) {
+        blob[i] = static_cast<std::byte>(i * 3u + 1u);
+    }
+
+    auto apply_initial = [&](auto& b) {
+        b.set_null(0, "k_null");
+        b.set_bool(0, "k_bool", true);
+        b.set_i64(0, "k_i64", -1234567890123LL);
+        b.set_f64(0, "k_f64", 3.141592653589793);
+        b.set_f64(0, "k_nzero", neg_zero);
+        b.set_f64(0, "k_cnan", custom_nan);
+        b.set_str(0, "k_str", "hello");
+        b.set_str(0, "k_str_nul", nul_str);
+        b.set_str(0, "k_str3", "abc"); // total len = 1 + 4 + 3 + 1 = 9B (matches i64/f64!)
+        b.set_bytes(0, "k_bytes", blob);
+        b.set_bytes(0, "k_bytes4", std::span<const std::byte>(blob.data(), 4)); // total = 9B
+
+        auto u_sp = b.set_bytes_uninitialized(0, "k_uninit", 13);
+        for (size_t i = 0; i < u_sp.size(); ++i) {
+            u_sp[i] = static_cast<std::byte>(0xA0u + i);
+        }
+
+        for (size_t align : {size_t{1}, size_t{2}, size_t{4}, size_t{8}, size_t{16}}) {
+            const std::string ak = "k_aligned_" + std::to_string(align);
+            auto a_sp = b.set_bytes_aligned_uninitialized(0, ak, 17, align);
+            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(a_sp.data()) % align, 0u)
+                << "alignment=" << align;
+            for (size_t i = 0; i < a_sp.size(); ++i) {
+                a_sp[i] = static_cast<std::byte>((align + i) & 0xFFu);
+            }
+        }
+
+        const size_t sub_obj = b.set_obj(0, "k_nested_obj");
+        b.set_i64(sub_obj, "x", 77);
+        b.set_str(sub_obj, "y", "nested");
+        const size_t sub_arr = b.set_arr(0, "k_nested_arr");
+        b.arr_append_i64(sub_arr, 11);
+        b.arr_append_str(sub_arr, "twenty_two");
+    };
+
+    apply_initial(tb);
+    apply_initial(lb);
+    expect_wire_bit_exact(tb, lb, "after initial all-types writes");
+
+    // In-place overwrites (must NOT grow buffer size!)
+    const size_t size_before_ip = tb.size();
+    auto apply_inplace = [&](auto& b) {
+        b.set_null(0, "k_null");
+        b.set_bool(0, "k_bool", false);
+        b.set_i64(0, "k_i64", 9876543210LL);
+        b.set_f64(0, "k_f64", -2.718281828);
+        b.set_str(0, "k_str", "world"); // exact same 5B length
+        // Cross-type same-size in-place overwrites:
+        b.set_f64(0, "k_i64", 42.5);     // Int64(9B) -> Float64(9B)
+        b.set_i64(0, "k_str3", 555555LL); // String(3B, total 9B) -> Int64(9B)
+        b.set_f64(0, "k_bytes4", -9.25);  // Bytes(4B, total 9B) -> Float64(9B)
+    };
+    apply_inplace(tb);
+    apply_inplace(lb);
+    EXPECT_EQ(tb.size(), size_before_ip);
+    EXPECT_EQ(lb.size(), size_before_ip);
+    expect_wire_bit_exact(tb, lb, "after in-place overwrites");
+
+    // Append-fallback overwrites (size change & alignment change)
+    auto apply_fallback = [&](auto& b) {
+        b.set_str(0, "k_str", "much_longer_replacement_string_1234567890");
+        b.set_bytes(0, "k_bytes", std::span<const std::byte>(blob.data(), 10));
+        b.set_str(0, "k_bool", "bool_turned_string");
+        auto re_aligned = b.set_bytes_aligned_uninitialized(0, "k_uninit", 13, 16);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(re_aligned.data()) % 16u, 0u);
+        for (size_t i = 0; i < re_aligned.size(); ++i) {
+            re_aligned[i] = static_cast<std::byte>(0x55u ^ i);
+        }
+    };
+    apply_fallback(tb);
+    apply_fallback(lb);
+    expect_wire_bit_exact(tb, lb, "after append-fallback overwrites");
+
+    // Self-aliasing writes: copy string/bytes/key already stored inside the same buffer!
+    {
+        const std::string_view t_existing_str = tb.get_str(0, "k_str");
+        const std::string_view l_existing_str = lb.view().get_str(0, "k_str");
+        ASSERT_EQ(t_existing_str, l_existing_str);
+        // Self-aliasing value (append new key)
+        tb.set_str(0, "k_self_val", t_existing_str);
+        lb.set_str(0, "k_self_val", l_existing_str);
+        // Self-aliasing key AND value (using string inside buffer as both key and value!)
+        const std::string_view t_nested_s = tb.get_str(tb.get_obj(0, "k_nested_obj"), "y");
+        const std::string_view l_nested_s = lb.view().get_str(lb.view().get_obj(0, "k_nested_obj"), "y");
+        tb.set_str(0, t_nested_s, tb.get_str(0, "k_self_val"));
+        lb.set_str(0, l_nested_s, lb.view().get_str(0, "k_self_val"));
+        // Self-aliasing bytes
+        const auto t_b = tb.get_bytes(0, "k_bytes");
+        const auto l_b = lb.view().get_bytes(0, "k_bytes");
+        tb.set_bytes(0, "k_self_bytes", t_b);
+        lb.set_bytes(0, "k_self_bytes", l_b);
+        // Self-aliasing in-place overwrite (same key, value pointing to itself!)
+        tb.set_str(0, "k_self_val", tb.get_str(0, "k_self_val"));
+        lb.set_str(0, "k_self_val", lb.view().get_str(0, "k_self_val"));
+    }
+    expect_wire_bit_exact(tb, lb, "after self-aliasing writes");
+
+    const BufferView tv(tb.data(), tb.size());
+    const legacy::BufferViewLegacy lv = lb.view();
+    for (std::string_view k : {
+             "k_null", "k_bool", "k_i64", "k_f64", "k_nzero", "k_cnan",
+             "k_str", "k_str_nul", "k_str3", "k_bytes", "k_bytes4", "k_uninit",
+             "k_aligned_1", "k_aligned_2", "k_aligned_4", "k_aligned_8", "k_aligned_16",
+             "k_nested_obj", "k_nested_arr", "k_self_val", "nested", "k_self_bytes"}) {
+        compare_object_key_all_ops(tv, lv, 0, HashedKey(k), "w3_obj:" + std::string(k));
+    }
+}
+
+TEST(TelosDifferentialOracle, Wave3LargeSplitObjectCollisionsEraseReinsertAndCompact) {
+    // Default-constructed (0 initial capacity) to heavily stress status==1 grow retries & status==2 splits!
+    Buffer tb;
+    legacy::BufferLegacy lb;
+    tb.init_object();
+    lb.init_object();
+
+    constexpr int kNumKeys = 320;
+    std::vector<std::string> keys;
+    keys.reserve(kNumKeys);
+    for (int i = 0; i < kNumKeys; ++i) {
+        std::string k = "w3_key_" + std::to_string(i) + "_m_" + std::to_string((i * 53) % 101);
+        keys.push_back(k);
+        auto insert_one = [&](auto& b) {
+            switch (i % 5) {
+                case 0: b.set_i64(0, k, static_cast<int64_t>(i) * 1000003LL - 7777LL); break;
+                case 1: b.set_f64(0, k, static_cast<double>(i) * 0.25 - 12.5); break;
+                case 2: b.set_str(0, k, "val_str_" + std::to_string(i) + "_end"); break;
+                case 3: b.set_bool(0, k, (i % 2) == 0); break;
+                case 4: b.set_null(0, k); break;
+            }
+        };
+        insert_one(tb);
+        insert_one(lb);
+    }
+
+    // 20 forced same-hash keys spanning multiple splits + updates of existing colliding keys
+    constexpr uint32_t kColHash = 0xCAFEBABEu;
+    std::vector<std::string> col_keys;
+    for (int i = 0; i < 20; ++i) {
+        std::string ck = "collision_key_" + std::string(1, static_cast<char>('A' + i));
+        col_keys.push_back(ck);
+        const HashedKey hk(ck, kColHash);
+        tb.set_i64(0, hk, 1000 + i);
+        lb.set_i64(0, hk, 1000 + i);
+    }
+    // Overwrite colliding keys (including promoted medians!)
+    for (int i = 0; i < 20; i += 2) {
+        const HashedKey hk(col_keys[static_cast<size_t>(i)], kColHash);
+        tb.set_str(0, hk, "updated_col_" + std::to_string(i));
+        lb.set_str(0, hk, "updated_col_" + std::to_string(i));
+    }
+
+    expect_wire_bit_exact(tb, lb, "after 320 split keys + 20 colliding keys");
+
+    // Erase every 5th regular key + half of colliding keys; verify double-erase returns false
+    for (int i = 0; i < kNumKeys; i += 5) {
+        const HashedKey hk(keys[static_cast<size_t>(i)]);
+        EXPECT_TRUE(tb.erase(0, hk));
+        EXPECT_TRUE(lb.erase(0, hk));
+        EXPECT_FALSE(tb.erase(0, hk));
+        EXPECT_FALSE(lb.erase(0, hk));
+    }
+    for (int i = 1; i < 20; i += 2) {
+        const HashedKey hk(col_keys[static_cast<size_t>(i)], kColHash);
+        EXPECT_TRUE(tb.erase(0, hk));
+        EXPECT_TRUE(lb.erase(0, hk));
+    }
+    EXPECT_FALSE(tb.erase(0, "definitely_missing_key"));
+    EXPECT_FALSE(lb.erase(0, "definitely_missing_key"));
+
+    expect_wire_bit_exact(tb, lb, "after erases");
+
+    // Verify from_view() does NOT materialize when erasing a missing key, and DOES materialize on hit
+    {
+        Buffer view_buf = Buffer::from_view(tb.data(), tb.size());
+        EXPECT_TRUE(view_buf.is_view());
+        EXPECT_FALSE(view_buf.erase(0, "definitely_missing_key"));
+        EXPECT_TRUE(view_buf.is_view());
+        EXPECT_TRUE(view_buf.erase(0, keys[1]));
+        EXPECT_FALSE(view_buf.is_view());
+        EXPECT_EQ(view_buf.get_type_noexcept(0, keys[1]), Type::Invalid);
+    }
+
+    // Re-insert half of the erased keys (must append over Type::Invalid tombstones!)
+    for (int i = 0; i < kNumKeys; i += 10) {
+        const HashedKey hk(keys[static_cast<size_t>(i)]);
+        tb.set_str(0, hk, "reinserted_" + std::to_string(i));
+        lb.set_str(0, hk, "reinserted_" + std::to_string(i));
+    }
+
+    expect_wire_bit_exact(tb, lb, "after re-inserts over tombstones");
+
+    // Lookup + JSON serialization parity
+    const BufferView tv(tb.data(), tb.size());
+    const legacy::BufferViewLegacy lv = lb.view();
+    for (int i = 0; i < kNumKeys; ++i) {
+        compare_object_key_all_ops(tv, lv, 0, HashedKey(keys[static_cast<size_t>(i)]),
+                                   "split320:" + keys[static_cast<size_t>(i)]);
+    }
+    for (int i = 0; i < 20; ++i) {
+        const HashedKey hk(col_keys[static_cast<size_t>(i)], kColHash);
+        compare_object_key_all_ops(tv, lv, 0, hk, "col20:" + col_keys[static_cast<size_t>(i)]);
+    }
+
+    const Buffer leg_as_buf(lb.data(), lb.size());
+    const std::string json_telos = lite3_json::to_json_string(tb);
+    const std::string json_legacy = lite3_json::to_json_string(leg_as_buf);
+    EXPECT_EQ(json_telos, json_legacy);
+
+    // Compact must preserve exact JSON semantics and shrink size (tombstones reclaimed)
+    const size_t size_before_compact = tb.size();
+    tb.compact();
+    EXPECT_LT(tb.size(), size_before_compact);
+    EXPECT_EQ(lite3_json::to_json_string(tb), json_legacy);
+}
+
+TEST(TelosDifferentialOracle, Wave3LargeSplitArrayAppendAndNestedContainers) {
+    Buffer tb;
+    legacy::BufferLegacy lb;
+    tb.init_array();
+    lb.init_array();
+    expect_wire_bit_exact(tb, lb, "init_array");
+
+    constexpr uint32_t kNumElems = 220;
+    const std::array<std::byte, 5> sample_bytes = {
+        std::byte{0xDE}, std::byte{0xAD}, std::byte{0xBE}, std::byte{0xEF}, std::byte{0x42}};
+
+    for (uint32_t i = 0; i < kNumElems; ++i) {
+        auto append_one = [&](auto& b) {
+            switch (i % 9) {
+                case 0: b.arr_append_null(0); break;
+                case 1: b.arr_append_bool(0, (i & 1u) != 0); break;
+                case 2: b.arr_append_i64(0, static_cast<int64_t>(i) * -99991LL); break;
+                case 3: b.arr_append_f64(0, static_cast<double>(i) * 0.125 - 10.0); break;
+                case 4: b.arr_append_str(0, "arr_str_" + std::to_string(i)); break;
+                case 5: b.arr_append_bytes(0, sample_bytes); break;
+                case 6: {
+                    auto sp = b.arr_append_bytes_uninitialized(0, 7);
+                    for (size_t j = 0; j < sp.size(); ++j) {
+                        sp[j] = static_cast<std::byte>((i + j) & 0xFFu);
+                    }
+                    break;
+                }
+                case 7: {
+                    const size_t obj_ofs = b.arr_append_obj(0);
+                    for (int k = 0; k < 10; ++k) { // triggers nested object split!
+                        b.set_i64(obj_ofs, "f_" + std::to_string(k), static_cast<int64_t>(i * 10 + k));
+                    }
+                    break;
+                }
+                case 8: {
+                    const size_t sub_arr = b.arr_append_arr(0);
+                    for (int k = 0; k < 10; ++k) { // triggers nested array split!
+                        b.arr_append_i64(sub_arr, static_cast<int64_t>(i * 100 + k));
+                    }
+                    break;
+                }
+            }
+        };
+        append_one(tb);
+        append_one(lb);
+    }
+
+    // Self-aliasing array append (appending string already stored in element 4!)
+    tb.arr_append_str(0, tb.arr_get_str(0, 4));
+    lb.arr_append_str(0, lb.view().arr_get_str(0, 4));
+
+    expect_wire_bit_exact(tb, lb, "after 221 split array appends + nested splits + self-alias");
+
+    const BufferView tv(tb.data(), tb.size());
+    const legacy::BufferViewLegacy lv = lb.view();
+    ASSERT_EQ(tv.arr_size(0), lv.arr_size(0));
+    ASSERT_EQ(tv.arr_size(0), kNumElems + 1u);
+
+    for (uint32_t i = 0; i <= kNumElems + 1u; ++i) {
+        compare_array_index_all_ops(tv, lv, 0, i, "w3_arr[" + std::to_string(i) + "]");
+    }
+
+    const Buffer leg_as_buf(lb.data(), lb.size());
+    EXPECT_EQ(lite3_json::to_json_string(tb), lite3_json::to_json_string(leg_as_buf));
+}
+
+TEST(TelosDifferentialOracle, Wave3ErrorAndExceptionParity) {
+    // 1. Invalid alignment parity
+    {
+        Buffer tb;
+        legacy::BufferLegacy lb;
+        tb.init_object();
+        lb.init_object();
+        for (size_t bad_align : {size_t{0}, size_t{3}, size_t{5}, size_t{12}, size_t{32}}) {
+            expect_exception_parity(
+                [&] { return tb.set_bytes_aligned_uninitialized(0, "k", 8, bad_align).size(); },
+                [&] { return lb.set_bytes_aligned_uninitialized(0, "k", 8, bad_align).size(); },
+                "bad_align=" + std::to_string(bad_align));
+        }
+    }
+
+    // 2. Invalid offset parity (uninitialized buffer & out-of-bounds offset)
+    {
+        Buffer tb_empty;
+        legacy::BufferLegacy lb_empty;
+        expect_exception_parity(
+            [&] { tb_empty.set_i64(0, "k", 1); return 0; },
+            [&] { lb_empty.set_i64(0, "k", 1); return 0; },
+            "empty set_i64");
+        expect_exception_parity(
+            [&] { tb_empty.arr_append_i64(0, 1); return 0; },
+            [&] { lb_empty.arr_append_i64(0, 1); return 0; },
+            "empty arr_append_i64");
+        expect_exception_parity(
+            [&] { return tb_empty.erase(0, "k"); },
+            [&] { return lb_empty.erase(0, "k"); },
+            "empty erase");
+
+        Buffer tb;
+        legacy::BufferLegacy lb;
+        tb.init_object();
+        lb.init_object();
+        for (size_t bad_ofs : {size_t{1}, size_t{96}, std::numeric_limits<size_t>::max()}) {
+            expect_exception_parity(
+                [&] { tb.set_i64(bad_ofs, "k", 1); return 0; },
+                [&] { lb.set_i64(bad_ofs, "k", 1); return 0; },
+                "bad_ofs set_i64=" + std::to_string(bad_ofs));
+            expect_exception_parity(
+                [&] { return tb.erase(bad_ofs, "k"); },
+                [&] { return lb.erase(bad_ofs, "k"); },
+                "bad_ofs erase=" + std::to_string(bad_ofs));
+        }
+    }
+
+    // 3. Non-array arr_append_* parity
+    {
+        Buffer tb;
+        legacy::BufferLegacy lb;
+        tb.init_object();
+        lb.init_object();
+        expect_exception_parity(
+            [&] { tb.arr_append_i64(0, 42); return 0; },
+            [&] { lb.arr_append_i64(0, 42); return 0; },
+            "non-array arr_append_i64");
+        expect_exception_parity(
+            [&] { tb.arr_append_str(0, "x"); return 0; },
+            [&] { lb.arr_append_str(0, "x"); return 0; },
+            "non-array arr_append_str");
+        expect_exception_parity(
+            [&] { return tb.arr_append_obj(0); },
+            [&] { return lb.arr_append_obj(0); },
+            "non-array arr_append_obj");
+        expect_exception_parity(
+            [&] { return tb.arr_append_arr(0); },
+            [&] { return lb.arr_append_arr(0); },
+            "non-array arr_append_arr");
+    }
+
+    // 4. Corrupt cyclic B-tree on erase, set, and arr_append
+    {
+        std::vector<uint8_t> cyclic_obj(2 * config::node_size, 0);
+        MutableNodeView n0(reinterpret_cast<PackedNodeLayout*>(cyclic_obj.data()));
+        n0.set_gen_type(1, Type::Object);
+        n0.set_child_offset(0, static_cast<uint32_t>(config::node_size));
+        MutableNodeView n1(reinterpret_cast<PackedNodeLayout*>(cyclic_obj.data() + config::node_size));
+        n1.set_gen_type(1, Type::Object);
+        n1.set_child_offset(0, static_cast<uint32_t>(config::node_size));
+
+        Buffer tb_e(cyclic_obj);
+        legacy::BufferLegacy lb_e(cyclic_obj);
+        expect_exception_parity(
+            [&] { return tb_e.erase(0, "loop"); },
+            [&] { return lb_e.erase(0, "loop"); },
+            "cyclic erase");
+
+        Buffer tb_s(cyclic_obj);
+        legacy::BufferLegacy lb_s(cyclic_obj);
+        expect_exception_parity(
+            [&] { tb_s.set_i64(0, "loop", 1); return 0; },
+            [&] { lb_s.set_i64(0, "loop", 1); return 0; },
+            "cyclic set_i64");
+
+        std::vector<uint8_t> cyclic_arr(2 * config::node_size, 0);
+        MutableNodeView a0(reinterpret_cast<PackedNodeLayout*>(cyclic_arr.data()));
+        a0.set_gen_type(1, Type::Array);
+        a0.set_child_offset(0, static_cast<uint32_t>(config::node_size));
+        MutableNodeView a1(reinterpret_cast<PackedNodeLayout*>(cyclic_arr.data() + config::node_size));
+        a1.set_gen_type(1, Type::Array);
+        a1.set_child_offset(0, static_cast<uint32_t>(config::node_size));
+
+        Buffer tb_a(cyclic_arr);
+        legacy::BufferLegacy lb_a(cyclic_arr);
+        expect_exception_parity(
+            [&] { tb_a.arr_append_i64(0, 1); return 0; },
+            [&] { lb_a.arr_append_i64(0, 1); return 0; },
+            "cyclic arr_append_i64");
+    }
+
+    // 5. Corrupt OOB child offset on set & arr_append
+    {
+        std::vector<uint8_t> oob_obj(config::node_size, 0);
+        MutableNodeView n0(reinterpret_cast<PackedNodeLayout*>(oob_obj.data()));
+        n0.set_gen_type(1, Type::Object);
+        n0.set_child_offset(0, 0xFFFF0000u);
+        Buffer tb(oob_obj);
+        legacy::BufferLegacy lb(oob_obj);
+        expect_exception_parity(
+            [&] { tb.set_i64(0, "x", 1); return 0; },
+            [&] { lb.set_i64(0, "x", 1); return 0; },
+            "oob child set_i64");
+
+        std::vector<uint8_t> oob_arr(config::node_size, 0);
+        MutableNodeView a0(reinterpret_cast<PackedNodeLayout*>(oob_arr.data()));
+        a0.set_gen_type(1, Type::Array);
+        a0.set_child_offset(0, 0xFFFF0000u);
+        Buffer tba(oob_arr);
+        legacy::BufferLegacy lba(oob_arr);
+        expect_exception_parity(
+            [&] { tba.arr_append_i64(0, 1); return 0; },
+            [&] { lba.arr_append_i64(0, 1); return 0; },
+            "oob child arr_append_i64");
+    }
+
+    // 6. Wave 3 shim null-pointer & kMaxSliceLen guards
+    {
+        uint8_t dummy = 0;
+        const size_t over_max = telos_shim::kMaxSliceLen + 1u;
+        EXPECT_FALSE(telos_shim::init_structure(nullptr, 128, 6).has_value());
+        EXPECT_FALSE(telos_shim::init_structure(&dummy, over_max, 6).has_value());
+        EXPECT_FALSE(telos_shim::set_entry(nullptr, 128, 96, 0, "k", 1u, 0, nullptr, 0, 1, false, false, true, 0, -1, 0, 0).ok);
+        EXPECT_FALSE(telos_shim::set_entry(&dummy, over_max, 96, 0, "k", 1u, 0, nullptr, 0, 1, false, false, true, 0, -1, 0, 0).ok);
+        EXPECT_FALSE(telos_shim::arr_append_entry(nullptr, 128, 96, 0, 0, nullptr, 0, false).ok);
+        EXPECT_FALSE(telos_shim::arr_append_entry(&dummy, over_max, 96, 0, 0, nullptr, 0, false).ok);
+        EXPECT_FALSE(telos_shim::erase_key(nullptr, 128, 96, 0, "k", 1u).ok);
+        EXPECT_FALSE(telos_shim::erase_key(&dummy, over_max, 96, 0, "k", 1u).ok);
     }
 }
 
