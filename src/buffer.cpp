@@ -1,8 +1,12 @@
 #include "buffer.hpp"
 #include "exception.hpp"
+#include "lite3_legacy_oracle.hpp"
 #include "node.hpp"
 #include "observability.hpp"
 #include "utils/hash.hpp"
+#ifdef LITE3CPP_USE_TELOS
+#include "lite3_telos_shim.hpp"
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -33,6 +37,28 @@ static inline int compare_key_only(const uint8_t *base, size_t data_size,
   uint32_t klen = 0;
   size_t tag_bytes = 0;
   if (!decode_key_tag(base, data_size, vo, klen, tag_bytes)) {
+    if (corrupt_tag != nullptr) {
+      *corrupt_tag = true;
+    }
+    return -1;
+  }
+  out_val_ofs = vo + tag_bytes + klen;
+  const size_t ksz = klen - 1;
+
+  std::string_view existing(
+      reinterpret_cast<const char *>(base + vo + tag_bytes), ksz);
+  return existing.compare(key);
+}
+
+static inline int compare_key_only_legacy(const uint8_t *base, size_t data_size,
+                                          const NodeView &node, int idx,
+                                          std::string_view key,
+                                          size_t &out_val_ofs,
+                                          bool *corrupt_tag = nullptr) noexcept {
+  const size_t vo = node.get_kv_offset(idx);
+  uint32_t klen = 0;
+  size_t tag_bytes = 0;
+  if (!legacy::decode_key_tag(base, data_size, vo, klen, tag_bytes)) {
     if (corrupt_tag != nullptr) {
       *corrupt_tag = true;
     }
@@ -758,8 +784,8 @@ template <bool IsArrayOp>
 __attribute__((always_inline))
 #endif
 static inline LookupResult
-lookup_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
-                  std::string_view key, uint32_t hash) noexcept {
+lookup_legacy_t(const uint8_t *base, size_t data_sz, size_t ofs,
+                std::string_view key, uint32_t hash) noexcept {
   ScopedMetric sm("get");
   constexpr Type expected_type = IsArrayOp ? Type::Array : Type::Object;
   if (base == nullptr || data_sz < sizeof(PackedNodeLayout)) [[unlikely]] {
@@ -795,7 +821,7 @@ lookup_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
         const size_t vo0 = packed->kv_ofs[i];
         uint32_t klen0 = 0;
         size_t tb0 = 0;
-        if (!decode_key_tag(base, data_sz, vo0, klen0, tb0)) [[unlikely]] {
+        if (!legacy::decode_key_tag(base, data_sz, vo0, klen0, tb0)) [[unlikely]] {
           return {};
         }
         if (static_cast<size_t>(klen0 - 1) == key.size() &&
@@ -807,8 +833,8 @@ lookup_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
           NodeView node(packed);
           bool corrupt_tag = false;
           while (i < count && packed->hashes[i] == hash) {
-            int kcmp = compare_key_only(base, data_sz, node, i, key,
-                                        matched_val_ofs, &corrupt_tag);
+            int kcmp = compare_key_only_legacy(base, data_sz, node, i, key,
+                                               matched_val_ofs, &corrupt_tag);
             if (corrupt_tag) [[unlikely]] {
               return {};
             }
@@ -851,6 +877,28 @@ lookup_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
 
     return {};
   }
+}
+
+template <bool IsArrayOp>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+static inline LookupResult
+lookup_noexcept_t(const uint8_t *base, size_t data_sz, size_t ofs,
+                  std::string_view key, uint32_t hash) noexcept {
+#ifdef LITE3CPP_USE_TELOS
+  ScopedMetric sm("get");
+  const auto hit = IsArrayOp
+                       ? telos_shim::find_arr(base, data_sz, ofs, hash)
+                       : telos_shim::find_key(base, data_sz, ofs, key, hash);
+  if (!hit.ok) {
+    return {nullptr, Type::Invalid, hit.err == -4};
+  }
+  return {reinterpret_cast<const std::byte *>(base + hit.val_ofs + 1),
+          static_cast<Type>(hit.val_type), false};
+#else
+  return lookup_legacy_t<IsArrayOp>(base, data_sz, ofs, key, hash);
+#endif
 }
 
 template <bool IsArrayOp>
@@ -1763,9 +1811,9 @@ std::span<const std::byte> Buffer::get_bytes(size_t ofs, const HashedKey& key) c
 // Single-pass noexcept try_get_* / arr_try_get_*
 namespace {
 
-std::optional<bool> decode_bool_noexcept(const uint8_t *base, size_t bound,
-                                         const std::byte *p,
-                                         Type t) noexcept {
+std::optional<bool> decode_bool_legacy(const uint8_t *base, size_t bound,
+                                       const std::byte *p,
+                                       Type t) noexcept {
   if (!p || t != Type::Bool)
     return std::nullopt;
   const size_t rem =
@@ -1777,9 +1825,9 @@ std::optional<bool> decode_bool_noexcept(const uint8_t *base, size_t bound,
   return raw != 0;
 }
 
-std::optional<int64_t> decode_i64_noexcept(const uint8_t *base, size_t bound,
-                                           const std::byte *p,
-                                           Type t) noexcept {
+std::optional<int64_t> decode_i64_legacy(const uint8_t *base, size_t bound,
+                                         const std::byte *p,
+                                         Type t) noexcept {
   if (!p || t != Type::Int64)
     return std::nullopt;
   const size_t rem =
@@ -1791,9 +1839,9 @@ std::optional<int64_t> decode_i64_noexcept(const uint8_t *base, size_t bound,
   return v;
 }
 
-std::optional<double> decode_f64_noexcept(const uint8_t *base, size_t bound,
-                                          const std::byte *p,
-                                          Type t) noexcept {
+std::optional<double> decode_f64_legacy(const uint8_t *base, size_t bound,
+                                        const std::byte *p,
+                                        Type t) noexcept {
   if (!p || t != Type::Float64)
     return std::nullopt;
   const size_t rem =
@@ -1805,10 +1853,10 @@ std::optional<double> decode_f64_noexcept(const uint8_t *base, size_t bound,
   return v;
 }
 
-std::optional<std::string_view> decode_str_noexcept(const uint8_t *base,
-                                                    size_t bound,
-                                                    const std::byte *p,
-                                                    Type t) noexcept {
+std::optional<std::string_view> decode_str_legacy(const uint8_t *base,
+                                                  size_t bound,
+                                                  const std::byte *p,
+                                                  Type t) noexcept {
   if (!p || t != Type::String)
     return std::nullopt;
   const size_t rem =
@@ -1823,8 +1871,8 @@ std::optional<std::string_view> decode_str_noexcept(const uint8_t *base,
 }
 
 std::optional<std::span<const std::byte>>
-decode_bytes_noexcept(const uint8_t *base, size_t bound, const std::byte *p,
-                      Type t) noexcept {
+decode_bytes_legacy(const uint8_t *base, size_t bound, const std::byte *p,
+                    Type t) noexcept {
   if (!p || t != Type::Bytes)
     return std::nullopt;
   const size_t rem =
@@ -1836,6 +1884,82 @@ decode_bytes_noexcept(const uint8_t *base, size_t bound, const std::byte *p,
   if (sz > rem - sizeof(uint32_t))
     return std::nullopt;
   return std::span<const std::byte>{p + sizeof(uint32_t), sz};
+}
+
+std::optional<bool> decode_bool_noexcept(const uint8_t *base, size_t bound,
+                                         const std::byte *p,
+                                         Type t) noexcept {
+#ifdef LITE3CPP_USE_TELOS
+  if (!p || t != Type::Bool || base == nullptr)
+    return std::nullopt;
+  const auto *u = reinterpret_cast<const uint8_t *>(p);
+  if (u <= base)
+    return std::nullopt;
+  return telos_shim::read_bool(base, bound, static_cast<size_t>(u - base) - 1u);
+#else
+  return decode_bool_legacy(base, bound, p, t);
+#endif
+}
+
+std::optional<int64_t> decode_i64_noexcept(const uint8_t *base, size_t bound,
+                                           const std::byte *p,
+                                           Type t) noexcept {
+#ifdef LITE3CPP_USE_TELOS
+  if (!p || t != Type::Int64 || base == nullptr)
+    return std::nullopt;
+  const auto *u = reinterpret_cast<const uint8_t *>(p);
+  if (u <= base)
+    return std::nullopt;
+  return telos_shim::read_i64(base, bound, static_cast<size_t>(u - base) - 1u);
+#else
+  return decode_i64_legacy(base, bound, p, t);
+#endif
+}
+
+std::optional<double> decode_f64_noexcept(const uint8_t *base, size_t bound,
+                                          const std::byte *p,
+                                          Type t) noexcept {
+#ifdef LITE3CPP_USE_TELOS
+  if (!p || t != Type::Float64 || base == nullptr)
+    return std::nullopt;
+  const auto *u = reinterpret_cast<const uint8_t *>(p);
+  if (u <= base)
+    return std::nullopt;
+  return telos_shim::read_f64(base, bound, static_cast<size_t>(u - base) - 1u);
+#else
+  return decode_f64_legacy(base, bound, p, t);
+#endif
+}
+
+std::optional<std::string_view> decode_str_noexcept(const uint8_t *base,
+                                                    size_t bound,
+                                                    const std::byte *p,
+                                                    Type t) noexcept {
+#ifdef LITE3CPP_USE_TELOS
+  if (!p || t != Type::String || base == nullptr)
+    return std::nullopt;
+  const auto *u = reinterpret_cast<const uint8_t *>(p);
+  if (u <= base)
+    return std::nullopt;
+  return telos_shim::read_str(base, bound, static_cast<size_t>(u - base) - 1u);
+#else
+  return decode_str_legacy(base, bound, p, t);
+#endif
+}
+
+std::optional<std::span<const std::byte>>
+decode_bytes_noexcept(const uint8_t *base, size_t bound, const std::byte *p,
+                      Type t) noexcept {
+#ifdef LITE3CPP_USE_TELOS
+  if (!p || t != Type::Bytes || base == nullptr)
+    return std::nullopt;
+  const auto *u = reinterpret_cast<const uint8_t *>(p);
+  if (u <= base)
+    return std::nullopt;
+  return telos_shim::read_bytes(base, bound, static_cast<size_t>(u - base) - 1u);
+#else
+  return decode_bytes_legacy(base, bound, p, t);
+#endif
 }
 
 std::optional<size_t> decode_node_ofs_noexcept(const uint8_t *base,
@@ -1987,157 +2111,149 @@ Iterator Buffer::begin(size_t ofs) const {
 Iterator Buffer::end(size_t) const { return Iterator(nullptr, 0, 0, 0); }
 
 // ============================================================================
-// BufferView (trivially copyable/destructible read-only view)
+// legacy::BufferViewLegacy (pure legacy C++ reference for differential oracle)
 // ============================================================================
 
 namespace {
 
-inline const std::byte *view_get_throwing(const uint8_t *base, size_t bound,
-                                          size_t ofs, std::string_view key,
-                                          uint32_t hash, Type &type) {
-  bool max_height_exceeded = false;
-  const std::byte *p = get_impl_noexcept_t<false>(
-      base, bound, ofs, key, hash, type, &max_height_exceeded);
-  if (max_height_exceeded) [[unlikely]] {
+inline const std::byte *view_get_throwing_legacy(const uint8_t *base,
+                                                 size_t bound, size_t ofs,
+                                                 std::string_view key,
+                                                 uint32_t hash, Type &type) {
+  const LookupResult r = lookup_legacy_t<false>(base, bound, ofs, key, hash);
+  type = r.type;
+  if (r.max_height) [[unlikely]] {
     throw exception("Corrupt B-tree: max height exceeded");
   }
-  return p;
+  return r.ptr;
 }
 
-inline const std::byte *view_arr_get_throwing(const uint8_t *base, size_t bound,
-                                              size_t ofs, uint32_t index,
-                                              Type &type) {
-  bool max_height_exceeded = false;
-  const std::byte *p = get_impl_noexcept_t<true>(
-      base, bound, ofs, {}, index, type, &max_height_exceeded);
-  if (max_height_exceeded) [[unlikely]] {
+inline const std::byte *view_arr_get_throwing_legacy(const uint8_t *base,
+                                                     size_t bound, size_t ofs,
+                                                     uint32_t index,
+                                                     Type &type) {
+  const LookupResult r = lookup_legacy_t<true>(base, bound, ofs, {}, index);
+  type = r.type;
+  if (r.max_height) [[unlikely]] {
     throw exception("Corrupt B-tree: max height exceeded");
   }
-  return p;
+  return r.ptr;
 }
 
 } // namespace
 
+namespace legacy {
+
 std::optional<bool>
-BufferView::try_get_bool(size_t ofs, const HashedKey &key) const noexcept {
-  const LookupResult r = lookup_noexcept_t<false>(m_data, m_size, ofs, key.key, key.hash);
-  return decode_bool_noexcept(m_data, m_size, r.ptr, r.type);
+BufferViewLegacy::try_get_bool(size_t ofs, const HashedKey &key) const noexcept {
+  const LookupResult r =
+      lookup_legacy_t<false>(m_data, m_size, ofs, key.key, key.hash);
+  return decode_bool_legacy(m_data, m_size, r.ptr, r.type);
 }
 
 std::optional<int64_t>
-BufferView::try_get_i64(size_t ofs, const HashedKey &key) const noexcept {
-  const LookupResult r = lookup_noexcept_t<false>(m_data, m_size, ofs, key.key, key.hash);
-  return decode_i64_noexcept(m_data, m_size, r.ptr, r.type);
+BufferViewLegacy::try_get_i64(size_t ofs, const HashedKey &key) const noexcept {
+  const LookupResult r =
+      lookup_legacy_t<false>(m_data, m_size, ofs, key.key, key.hash);
+  return decode_i64_legacy(m_data, m_size, r.ptr, r.type);
 }
 
 std::optional<double>
-BufferView::try_get_f64(size_t ofs, const HashedKey &key) const noexcept {
-  const LookupResult r = lookup_noexcept_t<false>(m_data, m_size, ofs, key.key, key.hash);
-  return decode_f64_noexcept(m_data, m_size, r.ptr, r.type);
+BufferViewLegacy::try_get_f64(size_t ofs, const HashedKey &key) const noexcept {
+  const LookupResult r =
+      lookup_legacy_t<false>(m_data, m_size, ofs, key.key, key.hash);
+  return decode_f64_legacy(m_data, m_size, r.ptr, r.type);
 }
 
 std::optional<std::string_view>
-BufferView::try_get_str(size_t ofs, const HashedKey &key) const noexcept {
-  const LookupResult r = lookup_noexcept_t<false>(m_data, m_size, ofs, key.key, key.hash);
-  return decode_str_noexcept(m_data, m_size, r.ptr, r.type);
+BufferViewLegacy::try_get_str(size_t ofs, const HashedKey &key) const noexcept {
+  const LookupResult r =
+      lookup_legacy_t<false>(m_data, m_size, ofs, key.key, key.hash);
+  return decode_str_legacy(m_data, m_size, r.ptr, r.type);
 }
 
 std::optional<std::span<const std::byte>>
-BufferView::try_get_bytes(size_t ofs, const HashedKey &key) const noexcept {
-  const LookupResult r = lookup_noexcept_t<false>(m_data, m_size, ofs, key.key, key.hash);
-  return decode_bytes_noexcept(m_data, m_size, r.ptr, r.type);
+BufferViewLegacy::try_get_bytes(size_t ofs,
+                                const HashedKey &key) const noexcept {
+  const LookupResult r =
+      lookup_legacy_t<false>(m_data, m_size, ofs, key.key, key.hash);
+  return decode_bytes_legacy(m_data, m_size, r.ptr, r.type);
 }
 
 std::optional<size_t>
-BufferView::try_get_obj(size_t ofs, const HashedKey &key) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = get_impl_noexcept_t<false>(
-      m_data, m_size, ofs, key.key, key.hash, t, nullptr);
-  return decode_node_ofs_noexcept(m_data, m_size, p, t, Type::Object);
+BufferViewLegacy::try_get_obj(size_t ofs, const HashedKey &key) const noexcept {
+  const LookupResult r =
+      lookup_legacy_t<false>(m_data, m_size, ofs, key.key, key.hash);
+  return decode_node_ofs_noexcept(m_data, m_size, r.ptr, r.type, Type::Object);
 }
 
 std::optional<size_t>
-BufferView::try_get_arr(size_t ofs, const HashedKey &key) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p = get_impl_noexcept_t<false>(
-      m_data, m_size, ofs, key.key, key.hash, t, nullptr);
-  return decode_node_ofs_noexcept(m_data, m_size, p, t, Type::Array);
+BufferViewLegacy::try_get_arr(size_t ofs, const HashedKey &key) const noexcept {
+  const LookupResult r =
+      lookup_legacy_t<false>(m_data, m_size, ofs, key.key, key.hash);
+  return decode_node_ofs_noexcept(m_data, m_size, r.ptr, r.type, Type::Array);
 }
 
 std::optional<bool>
-BufferView::arr_try_get_bool(size_t ofs, uint32_t index) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p =
-      get_impl_noexcept_t<true>(m_data, m_size, ofs, {}, index, t, nullptr);
-  return decode_bool_noexcept(m_data, m_size, p, t);
+BufferViewLegacy::arr_try_get_bool(size_t ofs, uint32_t index) const noexcept {
+  const LookupResult r = lookup_legacy_t<true>(m_data, m_size, ofs, {}, index);
+  return decode_bool_legacy(m_data, m_size, r.ptr, r.type);
 }
 
 std::optional<int64_t>
-BufferView::arr_try_get_i64(size_t ofs, uint32_t index) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p =
-      get_impl_noexcept_t<true>(m_data, m_size, ofs, {}, index, t, nullptr);
-  return decode_i64_noexcept(m_data, m_size, p, t);
+BufferViewLegacy::arr_try_get_i64(size_t ofs, uint32_t index) const noexcept {
+  const LookupResult r = lookup_legacy_t<true>(m_data, m_size, ofs, {}, index);
+  return decode_i64_legacy(m_data, m_size, r.ptr, r.type);
 }
 
 std::optional<double>
-BufferView::arr_try_get_f64(size_t ofs, uint32_t index) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p =
-      get_impl_noexcept_t<true>(m_data, m_size, ofs, {}, index, t, nullptr);
-  return decode_f64_noexcept(m_data, m_size, p, t);
+BufferViewLegacy::arr_try_get_f64(size_t ofs, uint32_t index) const noexcept {
+  const LookupResult r = lookup_legacy_t<true>(m_data, m_size, ofs, {}, index);
+  return decode_f64_legacy(m_data, m_size, r.ptr, r.type);
 }
 
 std::optional<std::string_view>
-BufferView::arr_try_get_str(size_t ofs, uint32_t index) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p =
-      get_impl_noexcept_t<true>(m_data, m_size, ofs, {}, index, t, nullptr);
-  return decode_str_noexcept(m_data, m_size, p, t);
+BufferViewLegacy::arr_try_get_str(size_t ofs, uint32_t index) const noexcept {
+  const LookupResult r = lookup_legacy_t<true>(m_data, m_size, ofs, {}, index);
+  return decode_str_legacy(m_data, m_size, r.ptr, r.type);
 }
 
 std::optional<std::span<const std::byte>>
-BufferView::arr_try_get_bytes(size_t ofs, uint32_t index) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p =
-      get_impl_noexcept_t<true>(m_data, m_size, ofs, {}, index, t, nullptr);
-  return decode_bytes_noexcept(m_data, m_size, p, t);
+BufferViewLegacy::arr_try_get_bytes(size_t ofs, uint32_t index) const noexcept {
+  const LookupResult r = lookup_legacy_t<true>(m_data, m_size, ofs, {}, index);
+  return decode_bytes_legacy(m_data, m_size, r.ptr, r.type);
 }
 
 std::optional<size_t>
-BufferView::arr_try_get_obj(size_t ofs, uint32_t index) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p =
-      get_impl_noexcept_t<true>(m_data, m_size, ofs, {}, index, t, nullptr);
-  return decode_node_ofs_noexcept(m_data, m_size, p, t, Type::Object);
+BufferViewLegacy::arr_try_get_obj(size_t ofs, uint32_t index) const noexcept {
+  const LookupResult r = lookup_legacy_t<true>(m_data, m_size, ofs, {}, index);
+  return decode_node_ofs_noexcept(m_data, m_size, r.ptr, r.type, Type::Object);
 }
 
 std::optional<size_t>
-BufferView::arr_try_get_arr(size_t ofs, uint32_t index) const noexcept {
-  Type t = Type::Invalid;
-  const std::byte *p =
-      get_impl_noexcept_t<true>(m_data, m_size, ofs, {}, index, t, nullptr);
-  return decode_node_ofs_noexcept(m_data, m_size, p, t, Type::Array);
+BufferViewLegacy::arr_try_get_arr(size_t ofs, uint32_t index) const noexcept {
+  const LookupResult r = lookup_legacy_t<true>(m_data, m_size, ofs, {}, index);
+  return decode_node_ofs_noexcept(m_data, m_size, r.ptr, r.type, Type::Array);
 }
 
-Type BufferView::get_type(size_t ofs, const HashedKey &key) const {
+Type BufferViewLegacy::get_type(size_t ofs, const HashedKey &key) const {
   Type t = Type::Invalid;
-  view_get_throwing(m_data, m_size, ofs, key.key, key.hash, t);
+  view_get_throwing_legacy(m_data, m_size, ofs, key.key, key.hash, t);
   return t;
 }
 
-Type BufferView::get_type_noexcept(size_t ofs,
-                                   const HashedKey &key) const noexcept {
-  Type t = Type::Invalid;
-  get_impl_noexcept_t<false>(m_data, m_size, ofs, key.key, key.hash, t, nullptr);
-  return t;
+Type BufferViewLegacy::get_type_noexcept(size_t ofs,
+                                         const HashedKey &key) const noexcept {
+  const LookupResult r =
+      lookup_legacy_t<false>(m_data, m_size, ofs, key.key, key.hash);
+  return r.type;
 }
 
-ViewValue BufferView::try_get_value(size_t ofs,
-                                    const HashedKey &key) const noexcept {
+ViewValue BufferViewLegacy::try_get_value(size_t ofs,
+                                          const HashedKey &key) const noexcept {
   ViewValue out;
   const LookupResult r =
-      lookup_noexcept_t<false>(m_data, m_size, ofs, key.key, key.hash);
+      lookup_legacy_t<false>(m_data, m_size, ofs, key.key, key.hash);
   if (r.type == Type::Invalid) {
     return out;
   }
@@ -2146,43 +2262,45 @@ ViewValue BufferView::try_get_value(size_t ofs,
     out.type = Type::Null;
     return out;
   case Type::Bool:
-    if (auto v = decode_bool_noexcept(m_data, m_size, r.ptr, r.type)) {
+    if (auto v = decode_bool_legacy(m_data, m_size, r.ptr, r.type)) {
       out.type = Type::Bool;
       out.scalar.b = *v;
     }
     return out;
   case Type::Int64:
-    if (auto v = decode_i64_noexcept(m_data, m_size, r.ptr, r.type)) {
+    if (auto v = decode_i64_legacy(m_data, m_size, r.ptr, r.type)) {
       out.type = Type::Int64;
       out.scalar.i64 = *v;
     }
     return out;
   case Type::Float64:
-    if (auto v = decode_f64_noexcept(m_data, m_size, r.ptr, r.type)) {
+    if (auto v = decode_f64_legacy(m_data, m_size, r.ptr, r.type)) {
       out.type = Type::Float64;
       out.scalar.f64 = *v;
     }
     return out;
   case Type::String:
-    if (auto v = decode_str_noexcept(m_data, m_size, r.ptr, r.type)) {
+    if (auto v = decode_str_legacy(m_data, m_size, r.ptr, r.type)) {
       out.type = Type::String;
       out.str = *v;
     }
     return out;
   case Type::Bytes:
-    if (auto v = decode_bytes_noexcept(m_data, m_size, r.ptr, r.type)) {
+    if (auto v = decode_bytes_legacy(m_data, m_size, r.ptr, r.type)) {
       out.type = Type::Bytes;
       out.bytes = *v;
     }
     return out;
   case Type::Object:
-    if (auto v = decode_node_ofs_noexcept(m_data, m_size, r.ptr, r.type, Type::Object)) {
+    if (auto v = decode_node_ofs_noexcept(m_data, m_size, r.ptr, r.type,
+                                          Type::Object)) {
       out.type = Type::Object;
       out.scalar.node_ofs = *v;
     }
     return out;
   case Type::Array:
-    if (auto v = decode_node_ofs_noexcept(m_data, m_size, r.ptr, r.type, Type::Array)) {
+    if (auto v = decode_node_ofs_noexcept(m_data, m_size, r.ptr, r.type,
+                                          Type::Array)) {
       out.type = Type::Array;
       out.scalar.node_ofs = *v;
     }
@@ -2192,220 +2310,174 @@ ViewValue BufferView::try_get_value(size_t ofs,
   }
 }
 
-Type BufferView::arr_get_type(size_t ofs, uint32_t index) const {
+Type BufferViewLegacy::arr_get_type(size_t ofs, uint32_t index) const {
   Type t = Type::Invalid;
-  view_arr_get_throwing(m_data, m_size, ofs, index, t);
+  view_arr_get_throwing_legacy(m_data, m_size, ofs, index, t);
   return t;
 }
 
-bool BufferView::get_bool(size_t ofs, const HashedKey &key) const {
+bool BufferViewLegacy::get_bool(size_t ofs, const HashedKey &key) const {
   Type t = Type::Invalid;
-  auto *p = view_get_throwing(m_data, m_size, ofs, key.key, key.hash, t);
+  auto *p = view_get_throwing_legacy(m_data, m_size, ofs, key.key, key.hash, t);
   if (!p || t != Type::Bool)
     throw exception("Type mismatch or not found");
-  const size_t rem =
-      m_size - static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - m_data);
-  if (rem < 1)
+  auto v = decode_bool_legacy(m_data, m_size, p, t);
+  if (!v)
     throw exception("Corrupt value");
-  uint8_t raw = 0;
-  std::memcpy(&raw, p, 1);
-  return raw != 0;
+  return *v;
 }
 
-int64_t BufferView::get_i64(size_t ofs, const HashedKey &key) const {
+int64_t BufferViewLegacy::get_i64(size_t ofs, const HashedKey &key) const {
   Type t = Type::Invalid;
-  auto *p = view_get_throwing(m_data, m_size, ofs, key.key, key.hash, t);
+  auto *p = view_get_throwing_legacy(m_data, m_size, ofs, key.key, key.hash, t);
   if (!p)
     return 0;
   if (t != Type::Int64)
     throw exception("Type mismatch");
-  const size_t rem =
-      m_size - static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - m_data);
-  if (rem < 8)
+  auto v = decode_i64_legacy(m_data, m_size, p, t);
+  if (!v)
     throw exception("Corrupt value");
-  int64_t v;
-  std::memcpy(&v, p, 8);
-  return v;
+  return *v;
 }
 
-double BufferView::get_f64(size_t ofs, const HashedKey &key) const {
+double BufferViewLegacy::get_f64(size_t ofs, const HashedKey &key) const {
   Type t = Type::Invalid;
-  auto *p = view_get_throwing(m_data, m_size, ofs, key.key, key.hash, t);
+  auto *p = view_get_throwing_legacy(m_data, m_size, ofs, key.key, key.hash, t);
   if (!p || t != Type::Float64)
     throw exception("Type mismatch or not found");
-  const size_t rem =
-      m_size - static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - m_data);
-  if (rem < 8)
+  auto v = decode_f64_legacy(m_data, m_size, p, t);
+  if (!v)
     throw exception("Corrupt value");
-  double v;
-  std::memcpy(&v, p, 8);
-  return v;
+  return *v;
 }
 
-std::string_view BufferView::get_str(size_t ofs, const HashedKey &key) const {
+std::string_view BufferViewLegacy::get_str(size_t ofs,
+                                           const HashedKey &key) const {
   Type t = Type::Invalid;
-  auto *p = view_get_throwing(m_data, m_size, ofs, key.key, key.hash, t);
+  auto *p = view_get_throwing_legacy(m_data, m_size, ofs, key.key, key.hash, t);
   if (!p || t != Type::String)
     return "";
-  const size_t rem =
-      m_size - static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - m_data);
-  if (rem < 4)
+  auto v = decode_str_legacy(m_data, m_size, p, t);
+  if (!v)
     throw exception("Corrupt string length");
-  uint32_t sz;
-  std::memcpy(&sz, p, 4);
-  if (sz > rem - 4)
-    throw exception("Corrupt string length");
-  return std::string_view(reinterpret_cast<const char *>(p + 4), sz);
+  return *v;
 }
 
 std::span<const std::byte>
-BufferView::get_bytes(size_t ofs, const HashedKey &key) const {
+BufferViewLegacy::get_bytes(size_t ofs, const HashedKey &key) const {
   Type t = Type::Invalid;
-  auto *p = view_get_throwing(m_data, m_size, ofs, key.key, key.hash, t);
+  auto *p = view_get_throwing_legacy(m_data, m_size, ofs, key.key, key.hash, t);
   if (p && t == Type::Bytes) {
-    const size_t rem =
-        m_size - static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - m_data);
-    if (rem < sizeof(uint32_t))
+    auto v = decode_bytes_legacy(m_data, m_size, p, t);
+    if (!v)
       throw exception("Corrupt bytes length");
-    uint32_t sz;
-    std::memcpy(&sz, p, sizeof(uint32_t));
-    if (sz > rem - sizeof(uint32_t))
-      throw exception("Corrupt bytes length");
-    return {reinterpret_cast<const std::byte *>(p + sizeof(uint32_t)), sz};
+    return *v;
   }
   return {};
 }
 
-size_t BufferView::get_obj(size_t ofs, const HashedKey &key) const {
+size_t BufferViewLegacy::get_obj(size_t ofs, const HashedKey &key) const {
   Type t = Type::Invalid;
-  auto *p = view_get_throwing(m_data, m_size, ofs, key.key, key.hash, t);
+  auto *p = view_get_throwing_legacy(m_data, m_size, ofs, key.key, key.hash, t);
   if (!p || t != Type::Object)
     throw exception("Type mismatch");
-  const size_t node_ofs =
-      static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - m_data);
-  if (m_size - node_ofs < config::node_size)
+  auto v = decode_node_ofs_noexcept(m_data, m_size, p, t, Type::Object);
+  if (!v)
     throw exception("Corrupt nested node");
-  return node_ofs;
+  return *v;
 }
 
-size_t BufferView::get_arr(size_t ofs, const HashedKey &key) const {
+size_t BufferViewLegacy::get_arr(size_t ofs, const HashedKey &key) const {
   Type t = Type::Invalid;
-  auto *p = view_get_throwing(m_data, m_size, ofs, key.key, key.hash, t);
+  auto *p = view_get_throwing_legacy(m_data, m_size, ofs, key.key, key.hash, t);
   if (!p || t != Type::Array)
     throw exception("Type mismatch");
-  const size_t node_ofs =
-      static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - m_data);
-  if (m_size - node_ofs < config::node_size)
+  auto v = decode_node_ofs_noexcept(m_data, m_size, p, t, Type::Array);
+  if (!v)
     throw exception("Corrupt nested node");
-  return node_ofs;
+  return *v;
 }
 
-bool BufferView::arr_get_bool(size_t ofs, uint32_t index) const {
+bool BufferViewLegacy::arr_get_bool(size_t ofs, uint32_t index) const {
   Type t = Type::Invalid;
-  auto *p = view_arr_get_throwing(m_data, m_size, ofs, index, t);
+  auto *p = view_arr_get_throwing_legacy(m_data, m_size, ofs, index, t);
   if (!p || t != Type::Bool)
     throw exception("Type mismatch or index out of bounds");
-  const size_t rem =
-      m_size - static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - m_data);
-  if (rem < 1)
+  auto v = decode_bool_legacy(m_data, m_size, p, t);
+  if (!v)
     throw exception("Corrupt value");
-  uint8_t raw = 0;
-  std::memcpy(&raw, p, 1);
-  return raw != 0;
+  return *v;
 }
 
-int64_t BufferView::arr_get_i64(size_t ofs, uint32_t index) const {
+int64_t BufferViewLegacy::arr_get_i64(size_t ofs, uint32_t index) const {
   Type t = Type::Invalid;
-  auto *p = view_arr_get_throwing(m_data, m_size, ofs, index, t);
+  auto *p = view_arr_get_throwing_legacy(m_data, m_size, ofs, index, t);
   if (!p || t != Type::Int64)
     throw exception("Type mismatch or index out of bounds");
-  const size_t rem =
-      m_size - static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - m_data);
-  if (rem < 8)
+  auto v = decode_i64_legacy(m_data, m_size, p, t);
+  if (!v)
     throw exception("Corrupt value");
-  int64_t v;
-  std::memcpy(&v, p, 8);
-  return v;
+  return *v;
 }
 
-double BufferView::arr_get_f64(size_t ofs, uint32_t index) const {
+double BufferViewLegacy::arr_get_f64(size_t ofs, uint32_t index) const {
   Type t = Type::Invalid;
-  auto *p = view_arr_get_throwing(m_data, m_size, ofs, index, t);
+  auto *p = view_arr_get_throwing_legacy(m_data, m_size, ofs, index, t);
   if (!p || t != Type::Float64)
     throw exception("Type mismatch or index out of bounds");
-  const size_t rem =
-      m_size - static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - m_data);
-  if (rem < 8)
+  auto v = decode_f64_legacy(m_data, m_size, p, t);
+  if (!v)
     throw exception("Corrupt value");
-  double v;
-  std::memcpy(&v, p, 8);
-  return v;
+  return *v;
 }
 
-std::string_view BufferView::arr_get_str(size_t ofs, uint32_t index) const {
+std::string_view BufferViewLegacy::arr_get_str(size_t ofs,
+                                               uint32_t index) const {
   Type t = Type::Invalid;
-  auto *p = view_arr_get_throwing(m_data, m_size, ofs, index, t);
+  auto *p = view_arr_get_throwing_legacy(m_data, m_size, ofs, index, t);
   if (!p || t != Type::String)
     throw exception("Type mismatch or index out of bounds");
-  const size_t rem =
-      m_size - static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - m_data);
-  if (rem < 4)
+  auto v = decode_str_legacy(m_data, m_size, p, t);
+  if (!v)
     throw exception("Corrupt string length");
-  uint32_t sz;
-  std::memcpy(&sz, p, 4);
-  if (sz > rem - 4)
-    throw exception("Corrupt string length");
-  return std::string_view(reinterpret_cast<const char *>(p + 4), sz);
+  return *v;
 }
 
 std::span<const std::byte>
-BufferView::arr_get_bytes(size_t ofs, uint32_t index) const {
+BufferViewLegacy::arr_get_bytes(size_t ofs, uint32_t index) const {
   Type t = Type::Invalid;
-  auto *p = view_arr_get_throwing(m_data, m_size, ofs, index, t);
+  auto *p = view_arr_get_throwing_legacy(m_data, m_size, ofs, index, t);
   if (!p || t != Type::Bytes)
     throw exception("Type mismatch");
-  const size_t rem =
-      m_size - static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - m_data);
-  if (rem < sizeof(uint32_t))
+  auto v = decode_bytes_legacy(m_data, m_size, p, t);
+  if (!v)
     throw exception("Corrupt bytes length");
-  uint32_t sz;
-  std::memcpy(&sz, p, sizeof(uint32_t));
-  if (sz > rem - sizeof(uint32_t))
-    throw exception("Corrupt bytes length");
-  return {reinterpret_cast<const std::byte *>(p + sizeof(uint32_t)), sz};
+  return *v;
 }
 
-size_t BufferView::arr_get_obj(size_t ofs, uint32_t index) const {
+size_t BufferViewLegacy::arr_get_obj(size_t ofs, uint32_t index) const {
   Type t = Type::Invalid;
-  auto *p = view_arr_get_throwing(m_data, m_size, ofs, index, t);
+  auto *p = view_arr_get_throwing_legacy(m_data, m_size, ofs, index, t);
   if (!p || t != Type::Object)
     throw exception("Type mismatch");
-  const size_t node_ofs =
-      static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - m_data);
-  if (m_size - node_ofs < config::node_size)
+  auto v = decode_node_ofs_noexcept(m_data, m_size, p, t, Type::Object);
+  if (!v)
     throw exception("Corrupt nested node");
-  return node_ofs;
+  return *v;
 }
 
-size_t BufferView::arr_get_arr(size_t ofs, uint32_t index) const {
+size_t BufferViewLegacy::arr_get_arr(size_t ofs, uint32_t index) const {
   Type t = Type::Invalid;
-  auto *p = view_arr_get_throwing(m_data, m_size, ofs, index, t);
+  auto *p = view_arr_get_throwing_legacy(m_data, m_size, ofs, index, t);
   if (!p || t != Type::Array)
     throw exception("Type mismatch");
-  const size_t node_ofs =
-      static_cast<size_t>(reinterpret_cast<const uint8_t *>(p) - m_data);
-  if (m_size - node_ofs < config::node_size)
+  auto v = decode_node_ofs_noexcept(m_data, m_size, p, t, Type::Array);
+  if (!v)
     throw exception("Corrupt nested node");
-  return node_ofs;
+  return *v;
 }
 
-ViewIterator BufferView::begin(size_t ofs) const noexcept {
-  return ViewIterator(m_data, m_size, ofs);
-}
-
-ViewIterator BufferView::end(size_t) const noexcept { return ViewIterator(); }
-
-uint32_t BufferView::arr_size(size_t ofs) const noexcept {
+uint32_t BufferViewLegacy::arr_size(size_t ofs) const noexcept {
   if (m_data == nullptr || m_size < sizeof(PackedNodeLayout) ||
       ofs > m_size - sizeof(PackedNodeLayout)) {
     return 0;
@@ -2416,5 +2488,519 @@ uint32_t BufferView::arr_size(size_t ofs) const noexcept {
   }
   return node.size();
 }
+
+} // namespace legacy
+
+// ============================================================================
+// BufferView (trivially copyable/destructible read-only view)
+// ============================================================================
+
+#ifdef LITE3CPP_USE_TELOS
+
+namespace {
+
+inline telos_shim::LookupHit view_find_key_telos(const uint8_t *base,
+                                                 size_t bound, size_t ofs,
+                                                 const HashedKey &key) noexcept {
+  ScopedMetric sm("get");
+  return telos_shim::find_key(base, bound, ofs, key.key, key.hash);
+}
+
+inline telos_shim::LookupHit view_find_arr_telos(const uint8_t *base,
+                                                 size_t bound, size_t ofs,
+                                                 uint32_t index) noexcept {
+  ScopedMetric sm("get");
+  return telos_shim::find_arr(base, bound, ofs, index);
+}
+
+inline telos_shim::LookupHit view_find_key_throwing(const uint8_t *base,
+                                                    size_t bound, size_t ofs,
+                                                    const HashedKey &key) {
+  const auto hit = view_find_key_telos(base, bound, ofs, key);
+  if (!hit.ok && hit.err == -4) [[unlikely]] {
+    throw exception("Corrupt B-tree: max height exceeded");
+  }
+  return hit;
+}
+
+inline telos_shim::LookupHit view_find_arr_throwing(const uint8_t *base,
+                                                    size_t bound, size_t ofs,
+                                                    uint32_t index) {
+  const auto hit = view_find_arr_telos(base, bound, ofs, index);
+  if (!hit.ok && hit.err == -4) [[unlikely]] {
+    throw exception("Corrupt B-tree: max height exceeded");
+  }
+  return hit;
+}
+
+inline std::optional<size_t>
+decode_nested_ofs_telos(size_t bound, const telos_shim::LookupHit &hit,
+                        Type expected) noexcept {
+  if (!hit.ok || static_cast<Type>(hit.val_type) != expected) {
+    return std::nullopt;
+  }
+  const size_t node_ofs = hit.val_ofs + 1u;
+  if (node_ofs > bound || bound - node_ofs < config::node_size) {
+    return std::nullopt;
+  }
+  return node_ofs;
+}
+
+} // namespace
+
+std::optional<bool>
+BufferView::try_get_bool(size_t ofs, const HashedKey &key) const noexcept {
+  const auto hit = view_find_key_telos(m_data, m_size, ofs, key);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Bool)
+    return std::nullopt;
+  return telos_shim::read_bool(m_data, m_size, hit.val_ofs);
+}
+
+std::optional<int64_t>
+BufferView::try_get_i64(size_t ofs, const HashedKey &key) const noexcept {
+  const auto hit = view_find_key_telos(m_data, m_size, ofs, key);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Int64)
+    return std::nullopt;
+  return telos_shim::read_i64(m_data, m_size, hit.val_ofs);
+}
+
+std::optional<double>
+BufferView::try_get_f64(size_t ofs, const HashedKey &key) const noexcept {
+  const auto hit = view_find_key_telos(m_data, m_size, ofs, key);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Float64)
+    return std::nullopt;
+  return telos_shim::read_f64(m_data, m_size, hit.val_ofs);
+}
+
+std::optional<std::string_view>
+BufferView::try_get_str(size_t ofs, const HashedKey &key) const noexcept {
+  const auto hit = view_find_key_telos(m_data, m_size, ofs, key);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::String)
+    return std::nullopt;
+  return telos_shim::read_str(m_data, m_size, hit.val_ofs);
+}
+
+std::optional<std::span<const std::byte>>
+BufferView::try_get_bytes(size_t ofs, const HashedKey &key) const noexcept {
+  const auto hit = view_find_key_telos(m_data, m_size, ofs, key);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Bytes)
+    return std::nullopt;
+  return telos_shim::read_bytes(m_data, m_size, hit.val_ofs);
+}
+
+std::optional<size_t>
+BufferView::try_get_obj(size_t ofs, const HashedKey &key) const noexcept {
+  const auto hit = view_find_key_telos(m_data, m_size, ofs, key);
+  return decode_nested_ofs_telos(m_size, hit, Type::Object);
+}
+
+std::optional<size_t>
+BufferView::try_get_arr(size_t ofs, const HashedKey &key) const noexcept {
+  const auto hit = view_find_key_telos(m_data, m_size, ofs, key);
+  return decode_nested_ofs_telos(m_size, hit, Type::Array);
+}
+
+std::optional<bool>
+BufferView::arr_try_get_bool(size_t ofs, uint32_t index) const noexcept {
+  const auto hit = view_find_arr_telos(m_data, m_size, ofs, index);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Bool)
+    return std::nullopt;
+  return telos_shim::read_bool(m_data, m_size, hit.val_ofs);
+}
+
+std::optional<int64_t>
+BufferView::arr_try_get_i64(size_t ofs, uint32_t index) const noexcept {
+  const auto hit = view_find_arr_telos(m_data, m_size, ofs, index);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Int64)
+    return std::nullopt;
+  return telos_shim::read_i64(m_data, m_size, hit.val_ofs);
+}
+
+std::optional<double>
+BufferView::arr_try_get_f64(size_t ofs, uint32_t index) const noexcept {
+  const auto hit = view_find_arr_telos(m_data, m_size, ofs, index);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Float64)
+    return std::nullopt;
+  return telos_shim::read_f64(m_data, m_size, hit.val_ofs);
+}
+
+std::optional<std::string_view>
+BufferView::arr_try_get_str(size_t ofs, uint32_t index) const noexcept {
+  const auto hit = view_find_arr_telos(m_data, m_size, ofs, index);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::String)
+    return std::nullopt;
+  return telos_shim::read_str(m_data, m_size, hit.val_ofs);
+}
+
+std::optional<std::span<const std::byte>>
+BufferView::arr_try_get_bytes(size_t ofs, uint32_t index) const noexcept {
+  const auto hit = view_find_arr_telos(m_data, m_size, ofs, index);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Bytes)
+    return std::nullopt;
+  return telos_shim::read_bytes(m_data, m_size, hit.val_ofs);
+}
+
+std::optional<size_t>
+BufferView::arr_try_get_obj(size_t ofs, uint32_t index) const noexcept {
+  const auto hit = view_find_arr_telos(m_data, m_size, ofs, index);
+  return decode_nested_ofs_telos(m_size, hit, Type::Object);
+}
+
+std::optional<size_t>
+BufferView::arr_try_get_arr(size_t ofs, uint32_t index) const noexcept {
+  const auto hit = view_find_arr_telos(m_data, m_size, ofs, index);
+  return decode_nested_ofs_telos(m_size, hit, Type::Array);
+}
+
+Type BufferView::get_type(size_t ofs, const HashedKey &key) const {
+  const auto hit = view_find_key_throwing(m_data, m_size, ofs, key);
+  return hit.ok ? static_cast<Type>(hit.val_type) : Type::Invalid;
+}
+
+Type BufferView::get_type_noexcept(size_t ofs,
+                                   const HashedKey &key) const noexcept {
+  const auto hit = view_find_key_telos(m_data, m_size, ofs, key);
+  return hit.ok ? static_cast<Type>(hit.val_type) : Type::Invalid;
+}
+
+ViewValue BufferView::try_get_value(size_t ofs,
+                                    const HashedKey &key) const noexcept {
+  ViewValue out;
+  const auto hit = view_find_key_telos(m_data, m_size, ofs, key);
+  if (!hit.ok) {
+    return out;
+  }
+  switch (static_cast<Type>(hit.val_type)) {
+  case Type::Null:
+    out.type = Type::Null;
+    return out;
+  case Type::Bool:
+    if (auto v = telos_shim::read_bool(m_data, m_size, hit.val_ofs)) {
+      out.type = Type::Bool;
+      out.scalar.b = *v;
+    }
+    return out;
+  case Type::Int64:
+    if (auto v = telos_shim::read_i64(m_data, m_size, hit.val_ofs)) {
+      out.type = Type::Int64;
+      out.scalar.i64 = *v;
+    }
+    return out;
+  case Type::Float64:
+    if (auto v = telos_shim::read_f64(m_data, m_size, hit.val_ofs)) {
+      out.type = Type::Float64;
+      out.scalar.f64 = *v;
+    }
+    return out;
+  case Type::String:
+    if (auto v = telos_shim::read_str(m_data, m_size, hit.val_ofs)) {
+      out.type = Type::String;
+      out.str = *v;
+    }
+    return out;
+  case Type::Bytes:
+    if (auto v = telos_shim::read_bytes(m_data, m_size, hit.val_ofs)) {
+      out.type = Type::Bytes;
+      out.bytes = *v;
+    }
+    return out;
+  case Type::Object:
+    if (auto v = decode_nested_ofs_telos(m_size, hit, Type::Object)) {
+      out.type = Type::Object;
+      out.scalar.node_ofs = *v;
+    }
+    return out;
+  case Type::Array:
+    if (auto v = decode_nested_ofs_telos(m_size, hit, Type::Array)) {
+      out.type = Type::Array;
+      out.scalar.node_ofs = *v;
+    }
+    return out;
+  default:
+    return out;
+  }
+}
+
+Type BufferView::arr_get_type(size_t ofs, uint32_t index) const {
+  const auto hit = view_find_arr_throwing(m_data, m_size, ofs, index);
+  return hit.ok ? static_cast<Type>(hit.val_type) : Type::Invalid;
+}
+
+bool BufferView::get_bool(size_t ofs, const HashedKey &key) const {
+  const auto hit = view_find_key_throwing(m_data, m_size, ofs, key);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Bool)
+    throw exception("Type mismatch or not found");
+  const auto v = telos_shim::read_bool(m_data, m_size, hit.val_ofs);
+  if (!v)
+    throw exception("Corrupt value");
+  return *v;
+}
+
+int64_t BufferView::get_i64(size_t ofs, const HashedKey &key) const {
+  const auto hit = view_find_key_throwing(m_data, m_size, ofs, key);
+  if (!hit.ok)
+    return 0;
+  if (static_cast<Type>(hit.val_type) != Type::Int64)
+    throw exception("Type mismatch");
+  const auto v = telos_shim::read_i64(m_data, m_size, hit.val_ofs);
+  if (!v)
+    throw exception("Corrupt value");
+  return *v;
+}
+
+double BufferView::get_f64(size_t ofs, const HashedKey &key) const {
+  const auto hit = view_find_key_throwing(m_data, m_size, ofs, key);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Float64)
+    throw exception("Type mismatch or not found");
+  const auto v = telos_shim::read_f64(m_data, m_size, hit.val_ofs);
+  if (!v)
+    throw exception("Corrupt value");
+  return *v;
+}
+
+std::string_view BufferView::get_str(size_t ofs, const HashedKey &key) const {
+  const auto hit = view_find_key_throwing(m_data, m_size, ofs, key);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::String)
+    return "";
+  const auto v = telos_shim::read_str(m_data, m_size, hit.val_ofs);
+  if (!v)
+    throw exception("Corrupt string length");
+  return *v;
+}
+
+std::span<const std::byte>
+BufferView::get_bytes(size_t ofs, const HashedKey &key) const {
+  const auto hit = view_find_key_throwing(m_data, m_size, ofs, key);
+  if (hit.ok && static_cast<Type>(hit.val_type) == Type::Bytes) {
+    const auto v = telos_shim::read_bytes(m_data, m_size, hit.val_ofs);
+    if (!v)
+      throw exception("Corrupt bytes length");
+    return *v;
+  }
+  return {};
+}
+
+size_t BufferView::get_obj(size_t ofs, const HashedKey &key) const {
+  const auto hit = view_find_key_throwing(m_data, m_size, ofs, key);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Object)
+    throw exception("Type mismatch");
+  const auto v = decode_nested_ofs_telos(m_size, hit, Type::Object);
+  if (!v)
+    throw exception("Corrupt nested node");
+  return *v;
+}
+
+size_t BufferView::get_arr(size_t ofs, const HashedKey &key) const {
+  const auto hit = view_find_key_throwing(m_data, m_size, ofs, key);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Array)
+    throw exception("Type mismatch");
+  const auto v = decode_nested_ofs_telos(m_size, hit, Type::Array);
+  if (!v)
+    throw exception("Corrupt nested node");
+  return *v;
+}
+
+bool BufferView::arr_get_bool(size_t ofs, uint32_t index) const {
+  const auto hit = view_find_arr_throwing(m_data, m_size, ofs, index);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Bool)
+    throw exception("Type mismatch or index out of bounds");
+  const auto v = telos_shim::read_bool(m_data, m_size, hit.val_ofs);
+  if (!v)
+    throw exception("Corrupt value");
+  return *v;
+}
+
+int64_t BufferView::arr_get_i64(size_t ofs, uint32_t index) const {
+  const auto hit = view_find_arr_throwing(m_data, m_size, ofs, index);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Int64)
+    throw exception("Type mismatch or index out of bounds");
+  const auto v = telos_shim::read_i64(m_data, m_size, hit.val_ofs);
+  if (!v)
+    throw exception("Corrupt value");
+  return *v;
+}
+
+double BufferView::arr_get_f64(size_t ofs, uint32_t index) const {
+  const auto hit = view_find_arr_throwing(m_data, m_size, ofs, index);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Float64)
+    throw exception("Type mismatch or index out of bounds");
+  const auto v = telos_shim::read_f64(m_data, m_size, hit.val_ofs);
+  if (!v)
+    throw exception("Corrupt value");
+  return *v;
+}
+
+std::string_view BufferView::arr_get_str(size_t ofs, uint32_t index) const {
+  const auto hit = view_find_arr_throwing(m_data, m_size, ofs, index);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::String)
+    throw exception("Type mismatch or index out of bounds");
+  const auto v = telos_shim::read_str(m_data, m_size, hit.val_ofs);
+  if (!v)
+    throw exception("Corrupt string length");
+  return *v;
+}
+
+std::span<const std::byte>
+BufferView::arr_get_bytes(size_t ofs, uint32_t index) const {
+  const auto hit = view_find_arr_throwing(m_data, m_size, ofs, index);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Bytes)
+    throw exception("Type mismatch");
+  const auto v = telos_shim::read_bytes(m_data, m_size, hit.val_ofs);
+  if (!v)
+    throw exception("Corrupt bytes length");
+  return *v;
+}
+
+size_t BufferView::arr_get_obj(size_t ofs, uint32_t index) const {
+  const auto hit = view_find_arr_throwing(m_data, m_size, ofs, index);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Object)
+    throw exception("Type mismatch");
+  const auto v = decode_nested_ofs_telos(m_size, hit, Type::Object);
+  if (!v)
+    throw exception("Corrupt nested node");
+  return *v;
+}
+
+size_t BufferView::arr_get_arr(size_t ofs, uint32_t index) const {
+  const auto hit = view_find_arr_throwing(m_data, m_size, ofs, index);
+  if (!hit.ok || static_cast<Type>(hit.val_type) != Type::Array)
+    throw exception("Type mismatch");
+  const auto v = decode_nested_ofs_telos(m_size, hit, Type::Array);
+  if (!v)
+    throw exception("Corrupt nested node");
+  return *v;
+}
+
+uint32_t BufferView::arr_size(size_t ofs) const noexcept {
+  return telos_shim::arr_size(m_data, m_size, ofs).value_or(0u);
+}
+
+#else // !LITE3CPP_USE_TELOS
+
+std::optional<bool>
+BufferView::try_get_bool(size_t ofs, const HashedKey &key) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).try_get_bool(ofs, key);
+}
+std::optional<int64_t>
+BufferView::try_get_i64(size_t ofs, const HashedKey &key) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).try_get_i64(ofs, key);
+}
+std::optional<double>
+BufferView::try_get_f64(size_t ofs, const HashedKey &key) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).try_get_f64(ofs, key);
+}
+std::optional<std::string_view>
+BufferView::try_get_str(size_t ofs, const HashedKey &key) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).try_get_str(ofs, key);
+}
+std::optional<std::span<const std::byte>>
+BufferView::try_get_bytes(size_t ofs, const HashedKey &key) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).try_get_bytes(ofs, key);
+}
+std::optional<size_t>
+BufferView::try_get_obj(size_t ofs, const HashedKey &key) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).try_get_obj(ofs, key);
+}
+std::optional<size_t>
+BufferView::try_get_arr(size_t ofs, const HashedKey &key) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).try_get_arr(ofs, key);
+}
+std::optional<bool>
+BufferView::arr_try_get_bool(size_t ofs, uint32_t index) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_try_get_bool(ofs, index);
+}
+std::optional<int64_t>
+BufferView::arr_try_get_i64(size_t ofs, uint32_t index) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_try_get_i64(ofs, index);
+}
+std::optional<double>
+BufferView::arr_try_get_f64(size_t ofs, uint32_t index) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_try_get_f64(ofs, index);
+}
+std::optional<std::string_view>
+BufferView::arr_try_get_str(size_t ofs, uint32_t index) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_try_get_str(ofs, index);
+}
+std::optional<std::span<const std::byte>>
+BufferView::arr_try_get_bytes(size_t ofs, uint32_t index) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_try_get_bytes(ofs, index);
+}
+std::optional<size_t>
+BufferView::arr_try_get_obj(size_t ofs, uint32_t index) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_try_get_obj(ofs, index);
+}
+std::optional<size_t>
+BufferView::arr_try_get_arr(size_t ofs, uint32_t index) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_try_get_arr(ofs, index);
+}
+Type BufferView::get_type(size_t ofs, const HashedKey &key) const {
+  return legacy::BufferViewLegacy(m_data, m_size).get_type(ofs, key);
+}
+Type BufferView::get_type_noexcept(size_t ofs,
+                                   const HashedKey &key) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).get_type_noexcept(ofs, key);
+}
+ViewValue BufferView::try_get_value(size_t ofs,
+                                    const HashedKey &key) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).try_get_value(ofs, key);
+}
+Type BufferView::arr_get_type(size_t ofs, uint32_t index) const {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_get_type(ofs, index);
+}
+bool BufferView::get_bool(size_t ofs, const HashedKey &key) const {
+  return legacy::BufferViewLegacy(m_data, m_size).get_bool(ofs, key);
+}
+int64_t BufferView::get_i64(size_t ofs, const HashedKey &key) const {
+  return legacy::BufferViewLegacy(m_data, m_size).get_i64(ofs, key);
+}
+double BufferView::get_f64(size_t ofs, const HashedKey &key) const {
+  return legacy::BufferViewLegacy(m_data, m_size).get_f64(ofs, key);
+}
+std::string_view BufferView::get_str(size_t ofs, const HashedKey &key) const {
+  return legacy::BufferViewLegacy(m_data, m_size).get_str(ofs, key);
+}
+std::span<const std::byte>
+BufferView::get_bytes(size_t ofs, const HashedKey &key) const {
+  return legacy::BufferViewLegacy(m_data, m_size).get_bytes(ofs, key);
+}
+size_t BufferView::get_obj(size_t ofs, const HashedKey &key) const {
+  return legacy::BufferViewLegacy(m_data, m_size).get_obj(ofs, key);
+}
+size_t BufferView::get_arr(size_t ofs, const HashedKey &key) const {
+  return legacy::BufferViewLegacy(m_data, m_size).get_arr(ofs, key);
+}
+bool BufferView::arr_get_bool(size_t ofs, uint32_t index) const {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_get_bool(ofs, index);
+}
+int64_t BufferView::arr_get_i64(size_t ofs, uint32_t index) const {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_get_i64(ofs, index);
+}
+double BufferView::arr_get_f64(size_t ofs, uint32_t index) const {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_get_f64(ofs, index);
+}
+std::string_view BufferView::arr_get_str(size_t ofs, uint32_t index) const {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_get_str(ofs, index);
+}
+std::span<const std::byte>
+BufferView::arr_get_bytes(size_t ofs, uint32_t index) const {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_get_bytes(ofs, index);
+}
+size_t BufferView::arr_get_obj(size_t ofs, uint32_t index) const {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_get_obj(ofs, index);
+}
+size_t BufferView::arr_get_arr(size_t ofs, uint32_t index) const {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_get_arr(ofs, index);
+}
+uint32_t BufferView::arr_size(size_t ofs) const noexcept {
+  return legacy::BufferViewLegacy(m_data, m_size).arr_size(ofs);
+}
+
+#endif // LITE3CPP_USE_TELOS
+
+ViewIterator BufferView::begin(size_t ofs) const noexcept {
+  return ViewIterator(m_data, m_size, ofs);
+}
+
+ViewIterator BufferView::end(size_t) const noexcept { return ViewIterator(); }
 
 } // namespace lite3cpp

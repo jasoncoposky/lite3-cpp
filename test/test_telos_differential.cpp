@@ -1,0 +1,736 @@
+#include <gtest/gtest.h>
+
+#include "buffer.hpp"
+#include "buffer_view.hpp"
+#include "exception.hpp"
+#include "lite3_legacy_oracle.hpp"
+#include "lite3_telos_shim.hpp"
+#include "node.hpp"
+#include "packed_node_layout.hpp"
+#include "utils/hash.hpp"
+#include "utils/hex.hpp"
+
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+using namespace lite3cpp;
+using namespace lite3cpp::literals;
+
+template <typename T>
+void expect_opt_eq(const std::optional<T>& a,
+                   const std::optional<T>& b,
+                   const std::string& ctx) {
+    ASSERT_EQ(a.has_value(), b.has_value()) << ctx;
+    if (a.has_value()) {
+        EXPECT_EQ(*a, *b) << ctx;
+    }
+}
+
+void expect_opt_f64_bit_exact(const std::optional<double>& a,
+                              const std::optional<double>& b,
+                              const std::string& ctx) {
+    ASSERT_EQ(a.has_value(), b.has_value()) << ctx;
+    if (a.has_value()) {
+        const double va = *a;
+        const double vb = *b;
+        EXPECT_EQ(std::memcmp(&va, &vb, sizeof(double)), 0)
+            << ctx << " bits_a=0x" << std::hex << std::bit_cast<uint64_t>(va)
+            << " bits_b=0x" << std::bit_cast<uint64_t>(vb);
+    }
+}
+
+void expect_opt_bytes_eq(const std::optional<std::span<const std::byte>>& a,
+                         const std::optional<std::span<const std::byte>>& b,
+                         const std::string& ctx) {
+    ASSERT_EQ(a.has_value(), b.has_value()) << ctx;
+    if (a.has_value()) {
+        ASSERT_EQ(a->size(), b->size()) << ctx;
+        if (!a->empty()) {
+            EXPECT_EQ(std::memcmp(a->data(), b->data(), a->size()), 0) << ctx;
+        }
+    }
+}
+
+void expect_view_value_eq(const ViewValue& a,
+                          const ViewValue& b,
+                          const std::string& ctx) {
+    ASSERT_EQ(a.type, b.type) << ctx;
+    switch (a.type) {
+        case Type::Null:
+        case Type::Invalid:
+            break;
+        case Type::Bool:
+            EXPECT_EQ(a.scalar.b, b.scalar.b) << ctx;
+            break;
+        case Type::Int64:
+            EXPECT_EQ(a.scalar.i64, b.scalar.i64) << ctx;
+            break;
+        case Type::Float64:
+            EXPECT_EQ(std::memcmp(&a.scalar.f64, &b.scalar.f64, sizeof(double)), 0) << ctx;
+            break;
+        case Type::String:
+            EXPECT_EQ(a.str, b.str) << ctx;
+            break;
+        case Type::Bytes:
+            ASSERT_EQ(a.bytes.size(), b.bytes.size()) << ctx;
+            if (!a.bytes.empty()) {
+                EXPECT_EQ(std::memcmp(a.bytes.data(), b.bytes.data(), a.bytes.size()), 0) << ctx;
+            }
+            break;
+        case Type::Object:
+        case Type::Array:
+            EXPECT_EQ(a.scalar.node_ofs, b.scalar.node_ofs) << ctx;
+            break;
+        default:
+            FAIL() << "Unexpected Type in ViewValue: " << static_cast<int>(a.type);
+    }
+}
+
+void compare_object_key_all_ops(const BufferView& telos_view,
+                                const legacy::BufferViewLegacy& leg_view,
+                                size_t ofs,
+                                const HashedKey& hk,
+                                const std::string& ctx) {
+    EXPECT_EQ(telos_view.get_type_noexcept(ofs, hk), leg_view.get_type_noexcept(ofs, hk)) << ctx;
+    expect_view_value_eq(telos_view.try_get_value(ofs, hk), leg_view.try_get_value(ofs, hk), ctx);
+    expect_opt_eq(telos_view.try_get_bool(ofs, hk), leg_view.try_get_bool(ofs, hk), ctx + " bool");
+    expect_opt_eq(telos_view.try_get_i64(ofs, hk), leg_view.try_get_i64(ofs, hk), ctx + " i64");
+    expect_opt_f64_bit_exact(telos_view.try_get_f64(ofs, hk), leg_view.try_get_f64(ofs, hk), ctx + " f64");
+    expect_opt_eq(telos_view.try_get_str(ofs, hk), leg_view.try_get_str(ofs, hk), ctx + " str");
+    expect_opt_bytes_eq(telos_view.try_get_bytes(ofs, hk), leg_view.try_get_bytes(ofs, hk), ctx + " bytes");
+    expect_opt_eq(telos_view.try_get_obj(ofs, hk), leg_view.try_get_obj(ofs, hk), ctx + " obj");
+    expect_opt_eq(telos_view.try_get_arr(ofs, hk), leg_view.try_get_arr(ofs, hk), ctx + " arr");
+}
+
+void compare_array_index_all_ops(const BufferView& telos_view,
+                                 const legacy::BufferViewLegacy& leg_view,
+                                 size_t ofs,
+                                 uint32_t idx,
+                                 const std::string& ctx) {
+    expect_opt_eq(telos_view.arr_try_get_bool(ofs, idx), leg_view.arr_try_get_bool(ofs, idx), ctx + " bool");
+    expect_opt_eq(telos_view.arr_try_get_i64(ofs, idx), leg_view.arr_try_get_i64(ofs, idx), ctx + " i64");
+    expect_opt_f64_bit_exact(telos_view.arr_try_get_f64(ofs, idx), leg_view.arr_try_get_f64(ofs, idx), ctx + " f64");
+    expect_opt_eq(telos_view.arr_try_get_str(ofs, idx), leg_view.arr_try_get_str(ofs, idx), ctx + " str");
+    expect_opt_bytes_eq(telos_view.arr_try_get_bytes(ofs, idx), leg_view.arr_try_get_bytes(ofs, idx), ctx + " bytes");
+    expect_opt_eq(telos_view.arr_try_get_obj(ofs, idx), leg_view.arr_try_get_obj(ofs, idx), ctx + " obj");
+    expect_opt_eq(telos_view.arr_try_get_arr(ofs, idx), leg_view.arr_try_get_arr(ofs, idx), ctx + " arr");
+}
+
+// ============================================================================
+// Wave 1 Differential Oracle
+// ============================================================================
+
+TEST(TelosDifferentialOracle, Wave1Djb2HashBitExact) {
+    EXPECT_EQ(utils::djb2_hash(""), legacy::djb2_hash(""));
+    EXPECT_EQ(telos_shim::djb2_hash(""), legacy::djb2_hash(""));
+
+    const std::array<std::string_view, 5> samples = {
+        "a",
+        "objPath",
+        "caf\xC3\xA9",
+        "\xF0\x9F\x9A\x80",
+        "key_with_ascii_0123456789_and_utf8_\xE2\x9C\x93",
+    };
+    for (std::string_view s : samples) {
+        EXPECT_EQ(utils::djb2_hash(s), legacy::djb2_hash(s)) << s;
+        EXPECT_EQ(telos_shim::djb2_hash(s), legacy::djb2_hash(s)) << s;
+    }
+
+    // Every single byte 0x00..0xFF including high-bit signed-char 0x80..0xFF
+    std::string all_256;
+    all_256.reserve(256);
+    for (int b = 0; b < 256; ++b) {
+        const char ch = static_cast<char>(static_cast<unsigned char>(b));
+        all_256.push_back(ch);
+        const std::string_view sv(&ch, 1);
+        EXPECT_EQ(utils::djb2_hash(sv), legacy::djb2_hash(sv)) << "byte=" << b;
+        EXPECT_EQ(telos_shim::djb2_hash(sv), legacy::djb2_hash(sv)) << "byte=" << b;
+    }
+    EXPECT_EQ(utils::djb2_hash(all_256), legacy::djb2_hash(all_256));
+
+    // High-bit only 128-byte sequence (0x80..0xFF)
+    const std::string_view high_bits(all_256.data() + 128, 128);
+    EXPECT_EQ(utils::djb2_hash(high_bits), legacy::djb2_hash(high_bits));
+}
+
+TEST(TelosDifferentialOracle, Wave1HexEncodeDecodeBitExact) {
+    EXPECT_EQ(utils::hex_encode({}), legacy::hex_encode({}));
+    EXPECT_EQ(utils::hex_decode(""), legacy::hex_decode(""));
+
+    std::vector<std::byte> all_bytes(256);
+    for (size_t i = 0; i < 256; ++i) {
+        all_bytes[i] = static_cast<std::byte>(i);
+    }
+    const std::string enc_t = utils::hex_encode(all_bytes);
+    const std::string enc_l = legacy::hex_encode(all_bytes);
+    EXPECT_EQ(enc_t, enc_l);
+    EXPECT_EQ(utils::hex_decode(enc_t), legacy::hex_decode(enc_l));
+    EXPECT_EQ(utils::hex_decode(enc_t), all_bytes);
+
+    const std::string_view mixed = "0123456789abcdefABCDEFdeadBEEF";
+    EXPECT_EQ(utils::hex_decode(mixed), legacy::hex_decode(mixed));
+
+    for (std::string_view bad : {"a", "abc", "0g", "g0", "0/", "0:", "0@", "0G", "0`", "0\xFF"}) {
+        EXPECT_THROW((void)utils::hex_decode(bad), std::runtime_error);
+        EXPECT_THROW((void)legacy::hex_decode(bad), std::runtime_error);
+    }
+}
+
+TEST(TelosDifferentialOracle, Wave1KeyTagBoundariesBitExact) {
+    const std::array<size_t, 12> boundaries = {
+        0u, 1u, 62u, 63u, 64u,
+        16382u, 16383u, 16384u,
+        4194302u, 4194303u, 4194304u,
+        0x3FFFFFFEu,
+    };
+    for (size_t klen : boundaries) {
+        EXPECT_EQ(key_tag_byte_count(klen), legacy::key_tag_byte_count(klen)) << klen;
+
+        std::array<uint8_t, 8> bt{}, bl{};
+        bt.fill(0x5Au);
+        bl.fill(0x5Au);
+        const size_t tbt = encode_key_tag(bt.data(), klen);
+        const size_t tbl = legacy::encode_key_tag(bl.data(), klen);
+        EXPECT_EQ(tbt, tbl) << klen;
+        EXPECT_EQ(bt, bl) << klen;
+    }
+
+    // Round-trip + truncation checks for 1/2/3/4-byte tags
+    for (size_t klen : {size_t{0}, size_t{62}, size_t{63}, size_t{16382}, size_t{16383}, size_t{70000}}) {
+        std::array<uint8_t, 4> tag{};
+        const size_t tb = encode_key_tag(tag.data(), klen);
+        std::vector<uint8_t> wire(tb + klen + 1u, 0x33u);
+        std::memcpy(wire.data(), tag.data(), tb);
+
+        uint32_t kt = 0, kl = 0;
+        size_t tbt = 0, tbl = 0;
+        EXPECT_TRUE(decode_key_tag(wire.data(), wire.size(), 0, kt, tbt));
+        EXPECT_TRUE(legacy::decode_key_tag(wire.data(), wire.size(), 0, kl, tbl));
+        EXPECT_EQ(kt, kl);
+        EXPECT_EQ(tbt, tbl);
+
+        // Truncated by 1 byte
+        EXPECT_FALSE(decode_key_tag(wire.data(), wire.size() - 1u, 0, kt, tbt));
+        EXPECT_FALSE(legacy::decode_key_tag(wire.data(), wire.size() - 1u, 0, kl, tbl));
+    }
+
+    // Zero-length buffer and klen==0 rejection
+    uint32_t k = 0;
+    size_t tb = 0;
+    std::array<uint8_t, 4> zero_tag = {0x00u, 0x00u, 0x00u, 0x00u};
+    EXPECT_FALSE(decode_key_tag(zero_tag.data(), 0, 0, k, tb));
+    EXPECT_FALSE(legacy::decode_key_tag(zero_tag.data(), 0, 0, k, tb));
+    EXPECT_FALSE(decode_key_tag(zero_tag.data(), zero_tag.size(), 0, k, tb));
+    EXPECT_FALSE(legacy::decode_key_tag(zero_tag.data(), zero_tag.size(), 0, k, tb));
+}
+
+// ============================================================================
+// Wave 2 Differential Oracle: All Value Types (Bit-Exact Float64, Embedded NUL)
+// ============================================================================
+
+TEST(TelosDifferentialOracle, Wave2AllValueTypesAndBitExactFloat64) {
+    Buffer buf(4096);
+    buf.init_object();
+
+    const double pos_zero = 0.0;
+    const double neg_zero = -0.0;
+    const double pi = 3.141592653589793;
+    const double pos_inf = std::numeric_limits<double>::infinity();
+    const double neg_inf = -std::numeric_limits<double>::infinity();
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double custom_nan = std::bit_cast<double>(0x7FF8000012345678ULL);
+
+    const std::string long_str(128, 'X');
+    const std::string utf8_str = "caf\xC3\xA9_\xF0\x9F\x9A\x80_\xE2\x9C\x93";
+    const std::string nul_str("abc\0def\0ghi", 11);
+
+    std::vector<std::byte> all_256(256);
+    for (size_t i = 0; i < 256; ++i) {
+        all_256[i] = static_cast<std::byte>(i);
+    }
+
+    buf.set_null(0, "k_null");
+    buf.set_bool(0, "k_true", true);
+    buf.set_bool(0, "k_false", false);
+    buf.set_i64(0, "k_i0", 0);
+    buf.set_i64(0, "k_im1", -1);
+    buf.set_i64(0, "k_imin", std::numeric_limits<int64_t>::min());
+    buf.set_i64(0, "k_imax", std::numeric_limits<int64_t>::max());
+    buf.set_f64(0, "k_f_pzero", pos_zero);
+    buf.set_f64(0, "k_f_nzero", neg_zero);
+    buf.set_f64(0, "k_f_pi", pi);
+    buf.set_f64(0, "k_f_pinf", pos_inf);
+    buf.set_f64(0, "k_f_ninf", neg_inf);
+    buf.set_f64(0, "k_f_qnan", qnan);
+    buf.set_f64(0, "k_f_cnan", custom_nan);
+    buf.set_str(0, "k_str_empty", "");
+    buf.set_str(0, "k_str_ascii", "hello world");
+    buf.set_str(0, "k_str_utf8", utf8_str);
+    buf.set_str(0, "k_str_long", long_str);
+    buf.set_str(0, "k_str_nul", nul_str);
+    buf.set_bytes(0, "k_bytes_empty", {});
+    buf.set_bytes(0, "k_bytes_256", all_256);
+
+    const size_t nested_obj = buf.set_obj(0, "k_obj");
+    buf.set_i64(nested_obj, "inner_i", -999999999999LL);
+    const size_t nested_arr = buf.set_arr(0, "k_arr");
+    buf.arr_append_null(nested_arr);
+    buf.arr_append_bool(nested_arr, true);
+    buf.arr_append_bool(nested_arr, false);
+    buf.arr_append_i64(nested_arr, std::numeric_limits<int64_t>::min());
+    buf.arr_append_f64(nested_arr, neg_zero);
+    buf.arr_append_f64(nested_arr, custom_nan);
+    buf.arr_append_str(nested_arr, nul_str);
+    buf.arr_append_bytes(nested_arr, all_256);
+
+    const BufferView tv(buf.data(), buf.size());
+    const legacy::BufferViewLegacy lv(buf.data(), buf.size());
+
+    const std::array<std::string_view, 25> keys = {
+        "k_null", "k_true", "k_false", "k_i0", "k_im1", "k_imin", "k_imax",
+        "k_f_pzero", "k_f_nzero", "k_f_pi", "k_f_pinf", "k_f_ninf", "k_f_qnan", "k_f_cnan",
+        "k_str_empty", "k_str_ascii", "k_str_utf8", "k_str_long", "k_str_nul",
+        "k_bytes_empty", "k_bytes_256", "k_obj", "k_arr",
+        "missing_key", "",
+    };
+    for (std::string_view k : keys) {
+        HashedKey hk(k);
+        compare_object_key_all_ops(tv, lv, 0, hk, "root:" + std::string(k));
+        EXPECT_EQ(tv.get_type(0, hk), lv.get_type(0, hk));
+
+        // Verify find_key_by_name (multi-module lite3_hash + lite3_btree_read composition)
+        const auto h1 = telos_shim::find_key(buf.data(), buf.size(), 0, hk.key, hk.hash);
+        const auto h2 = telos_shim::find_key_by_name(buf.data(), buf.size(), 0, hk.key);
+        EXPECT_EQ(h1.ok, h2.ok) << k;
+        if (h1.ok) {
+            EXPECT_EQ(h1.val_ofs, h2.val_ofs) << k;
+            EXPECT_EQ(h1.val_type, h2.val_type) << k;
+        }
+    }
+
+    // Explicitly verify -0.0 sign bit and custom NaN payload bit-exactness
+    auto f_pz = tv.try_get_f64(0, "k_f_pzero");
+    auto f_nz = tv.try_get_f64(0, "k_f_nzero");
+    ASSERT_TRUE(f_pz.has_value() && f_nz.has_value());
+    EXPECT_EQ(std::bit_cast<uint64_t>(*f_pz), 0x0000000000000000ULL);
+    EXPECT_EQ(std::bit_cast<uint64_t>(*f_nz), 0x8000000000000000ULL);
+
+    auto f_cnan = tv.try_get_f64(0, "k_f_cnan");
+    ASSERT_TRUE(f_cnan.has_value());
+    EXPECT_EQ(std::bit_cast<uint64_t>(*f_cnan), 0x7FF8000012345678ULL);
+
+    // Embedded NUL string round-trip
+    auto s_nul = tv.try_get_str(0, "k_str_nul");
+    ASSERT_TRUE(s_nul.has_value());
+    EXPECT_EQ(s_nul->size(), 11u);
+    EXPECT_EQ(*s_nul, nul_str);
+
+    // Throwing getters parity
+    EXPECT_EQ(tv.get_bool(0, "k_true"), lv.get_bool(0, "k_true"));
+    EXPECT_EQ(tv.get_i64(0, "k_imin"), lv.get_i64(0, "k_imin"));
+    EXPECT_EQ(tv.get_i64(0, "missing_key"), lv.get_i64(0, "missing_key"));
+    EXPECT_EQ(tv.get_str(0, "k_str_utf8"), lv.get_str(0, "k_str_utf8"));
+    EXPECT_EQ(tv.get_str(0, "missing_key"), lv.get_str(0, "missing_key"));
+    EXPECT_EQ(tv.get_bytes(0, "k_bytes_256").size(), lv.get_bytes(0, "k_bytes_256").size());
+    EXPECT_EQ(tv.get_bytes(0, "missing_key").size(), lv.get_bytes(0, "missing_key").size());
+    EXPECT_EQ(tv.get_obj(0, "k_obj"), lv.get_obj(0, "k_obj"));
+    EXPECT_EQ(tv.get_arr(0, "k_arr"), lv.get_arr(0, "k_arr"));
+
+    // Array elements + OOB parity
+    EXPECT_EQ(tv.arr_size(nested_arr), lv.arr_size(nested_arr));
+    EXPECT_EQ(tv.arr_size(nested_arr), 8u);
+    EXPECT_EQ(tv.arr_size(0), lv.arr_size(0));
+    EXPECT_EQ(tv.arr_size(0), 0u);
+    for (uint32_t i = 0; i <= 9u; ++i) {
+        EXPECT_EQ(tv.arr_get_type(nested_arr, i), lv.arr_get_type(nested_arr, i));
+        compare_array_index_all_ops(tv, lv, nested_arr, i, "arr[" + std::to_string(i) + "]");
+    }
+    compare_array_index_all_ops(tv, lv, nested_arr, std::numeric_limits<uint32_t>::max(), "arr[UINT32_MAX]");
+}
+
+// ============================================================================
+// Wave 2 Differential Oracle: Multi-Level B-Tree Splits (260+ Keys & 140+ Array)
+// ============================================================================
+
+TEST(TelosDifferentialOracle, Wave2MultiLevelSplitObjectAndNestedArray) {
+    Buffer buf(32768);
+    buf.init_object();
+
+    constexpr int kNumKeys = 260;
+    std::vector<std::string> keys;
+    keys.reserve(kNumKeys);
+    for (int i = 0; i < kNumKeys; ++i) {
+        std::string k = "split_key_" + std::to_string(i) + "_suffix_" + std::to_string((i * 37) % 97);
+        keys.push_back(k);
+        switch (i % 5) {
+            case 0: buf.set_i64(0, k, static_cast<int64_t>(i) * -1000003LL); break;
+            case 1: buf.set_f64(0, k, static_cast<double>(i) * 0.125 - 50.0); break;
+            case 2: buf.set_str(0, k, "payload_" + std::to_string(i)); break;
+            case 3: buf.set_bool(0, k, (i % 2) == 0); break;
+            case 4: buf.set_null(0, k); break;
+        }
+    }
+
+    // Erase every 17th key to verify tombstone handling across split levels
+    for (int i = 0; i < kNumKeys; i += 17) {
+        ASSERT_TRUE(buf.erase(0, keys[static_cast<size_t>(i)]));
+    }
+
+    // Deeply nested object chain + multi-level split array (140 elements)
+    size_t cur_obj = buf.set_obj(0, "deep_root");
+    for (int lvl = 0; lvl < 4; ++lvl) {
+        buf.set_i64(cur_obj, "level", lvl);
+        cur_obj = buf.set_obj(cur_obj, "child");
+    }
+    const size_t big_arr = buf.set_arr(cur_obj, "big_array");
+    constexpr uint32_t kNumArr = 140;
+    for (uint32_t i = 0; i < kNumArr; ++i) {
+        if (i % 3 == 0) {
+            buf.arr_append_i64(big_arr, static_cast<int64_t>(i) * 777LL);
+        } else if (i % 3 == 1) {
+            buf.arr_append_str(big_arr, "elem_" + std::to_string(i));
+        } else {
+            const size_t elem_obj = buf.arr_append_obj(big_arr);
+            buf.set_i64(elem_obj, "idx", static_cast<int64_t>(i));
+        }
+    }
+
+    const BufferView tv(buf.data(), buf.size());
+    const legacy::BufferViewLegacy lv(buf.data(), buf.size());
+
+    for (int i = 0; i < kNumKeys; ++i) {
+        const HashedKey hk(keys[static_cast<size_t>(i)]);
+        compare_object_key_all_ops(tv, lv, 0, hk, "split:" + keys[static_cast<size_t>(i)]);
+    }
+    for (int i = 0; i < 30; ++i) {
+        const std::string missing = "absent_key_" + std::to_string(i);
+        compare_object_key_all_ops(tv, lv, 0, HashedKey(missing), "missing:" + missing);
+    }
+
+    // Walk nested object chain identically
+    size_t t_ofs = 0;
+    size_t l_ofs = 0;
+    auto t_dr = tv.try_get_obj(t_ofs, "deep_root");
+    auto l_dr = lv.try_get_obj(l_ofs, "deep_root");
+    ASSERT_TRUE(t_dr.has_value() && l_dr.has_value());
+    EXPECT_EQ(*t_dr, *l_dr);
+    t_ofs = *t_dr;
+    l_ofs = *l_dr;
+    for (int lvl = 0; lvl < 4; ++lvl) {
+        expect_opt_eq(tv.try_get_i64(t_ofs, "level"), lv.try_get_i64(l_ofs, "level"), "lvl");
+        auto tc = tv.try_get_obj(t_ofs, "child");
+        auto lc = lv.try_get_obj(l_ofs, "child");
+        ASSERT_TRUE(tc.has_value() && lc.has_value());
+        EXPECT_EQ(*tc, *lc);
+        t_ofs = *tc;
+        l_ofs = *lc;
+    }
+
+    auto t_arr = tv.try_get_arr(t_ofs, "big_array");
+    auto l_arr = lv.try_get_arr(l_ofs, "big_array");
+    ASSERT_TRUE(t_arr.has_value() && l_arr.has_value());
+    EXPECT_EQ(*t_arr, *l_arr);
+    EXPECT_EQ(tv.arr_size(*t_arr), lv.arr_size(*l_arr));
+    EXPECT_EQ(tv.arr_size(*t_arr), kNumArr);
+
+    for (uint32_t i = 0; i < kNumArr; ++i) {
+        compare_array_index_all_ops(tv, lv, *t_arr, i, "big_arr[" + std::to_string(i) + "]");
+        if (i % 3 == 2) {
+            auto eo = tv.arr_try_get_obj(*t_arr, i);
+            ASSERT_TRUE(eo.has_value());
+            expect_opt_eq(tv.try_get_i64(*eo, "idx"), lv.try_get_i64(*eo, "idx"), "elem_obj.idx");
+        }
+    }
+    compare_array_index_all_ops(tv, lv, *t_arr, kNumArr, "big_arr[size]");
+    compare_array_index_all_ops(tv, lv, *t_arr, std::numeric_limits<uint32_t>::max(), "big_arr[UINT32_MAX]");
+}
+
+// ============================================================================
+// Wave 2 Differential Oracle: Real DJB2 Hash Collisions & Collisions Across Splits
+// ============================================================================
+
+TEST(TelosDifferentialOracle, Wave2RealDjb2CollisionsAndSplitCollisions) {
+    // 1. Real DJB2 collision pair: "stylist" and "subgenera" (both hash identically under DJB2!)
+    // Verify dynamically; also craft a colliding pair programmatically via birthday search if needed.
+    std::string col_a = "stylist";
+    std::string col_b = "subgenera";
+    if (legacy::djb2_hash(col_a) != legacy::djb2_hash(col_b)) {
+        // Fallback deterministic birthday search for a genuine 32-bit DJB2 collision
+        std::unordered_map<uint32_t, std::string> seen;
+        bool found = false;
+        for (uint32_t n = 0; n < 200000 && !found; ++n) {
+            std::string cand = "c" + std::to_string(n);
+            const uint32_t h = legacy::djb2_hash(cand);
+            auto it = seen.find(h);
+            if (it != seen.end()) {
+                col_a = it->second;
+                col_b = cand;
+                found = true;
+            } else {
+                seen.emplace(h, std::move(cand));
+            }
+        }
+        ASSERT_TRUE(found);
+    }
+    const uint32_t real_col_hash = legacy::djb2_hash(col_a);
+    ASSERT_EQ(real_col_hash, legacy::djb2_hash(col_b));
+    ASSERT_EQ(utils::djb2_hash(col_a), real_col_hash);
+    ASSERT_EQ(utils::djb2_hash(col_b), real_col_hash);
+    ASSERT_NE(col_a, col_b);
+
+    Buffer buf(4096);
+    buf.init_object();
+    buf.set_str(0, col_a, "val_a");
+    buf.set_str(0, col_b, "val_b");
+
+    // 2. Also insert 12 forced same-hash keys so collisions span multiple B-tree splits!
+    constexpr uint32_t kForcedHash = 0x12345678u;
+    for (int i = 0; i < 12; ++i) {
+        std::string k = "col_" + std::string(1, static_cast<char>('b' + i * 2));
+        buf.set_i64(0, HashedKey(k, kForcedHash), 100 + i);
+    }
+
+    const BufferView tv(buf.data(), buf.size());
+    const legacy::BufferViewLegacy lv(buf.data(), buf.size());
+
+    // Real DJB2 collision pair
+    compare_object_key_all_ops(tv, lv, 0, HashedKey(col_a), "real_col_a");
+    compare_object_key_all_ops(tv, lv, 0, HashedKey(col_b), "real_col_b");
+    EXPECT_EQ(tv.try_get_str(0, HashedKey(col_a)), std::optional<std::string_view>{"val_a"});
+    EXPECT_EQ(tv.try_get_str(0, HashedKey(col_b)), std::optional<std::string_view>{"val_b"});
+
+    // Missing key sharing exact real_col_hash (lexicographically before, between, after)
+    for (std::string_view absent : {"aaa_absent", "stzzzz", "zzz_absent"}) {
+        const HashedKey hk(absent, real_col_hash);
+        compare_object_key_all_ops(tv, lv, 0, hk, "real_col_absent");
+        EXPECT_EQ(tv.get_type_noexcept(0, hk), Type::Invalid);
+    }
+
+    // All 12 split-spanning colliding keys + missing interleaved keys
+    for (int i = 0; i < 12; ++i) {
+        std::string present = "col_" + std::string(1, static_cast<char>('b' + i * 2));
+        const HashedKey hk_present(present, kForcedHash);
+        compare_object_key_all_ops(tv, lv, 0, hk_present, "split_col_present:" + present);
+        EXPECT_EQ(tv.try_get_i64(0, hk_present), std::optional<int64_t>{100 + i});
+
+        std::string absent = "col_" + std::string(1, static_cast<char>('a' + i * 2));
+        const HashedKey hk_absent(absent, kForcedHash);
+        compare_object_key_all_ops(tv, lv, 0, hk_absent, "split_col_absent:" + absent);
+        EXPECT_EQ(tv.get_type_noexcept(0, hk_absent), Type::Invalid);
+    }
+    compare_object_key_all_ops(tv, lv, 0, HashedKey("col_~", kForcedHash), "split_col_after_all");
+}
+
+// ============================================================================
+// Wave 2 Adversarial Truncation Sweep (EVERY prefix length 0 .. buf.size())
+// ============================================================================
+
+TEST(TelosDifferentialOracle, Wave2AdversarialTruncationSweepEveryPrefix) {
+    // 1. Complex split Object buffer
+    Buffer obj_buf(4096);
+    obj_buf.init_object();
+    for (int i = 0; i < 18; ++i) {
+        std::string k = "k_" + std::to_string(i);
+        if (i % 3 == 0) obj_buf.set_i64(0, k, i * 11);
+        else if (i % 3 == 1) obj_buf.set_str(0, k, "value_str_" + std::to_string(i));
+        else obj_buf.set_f64(0, k, i * 1.5);
+    }
+    const size_t sub = obj_buf.set_obj(0, "nested");
+    obj_buf.set_bool(sub, "flag", true);
+    const std::array<std::byte, 6> blob = {
+        std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}, std::byte{5}, std::byte{6}};
+    obj_buf.set_bytes(0, "bin", blob);
+
+    const std::array<std::string_view, 7> probe_keys = {
+        "k_0", "k_1", "k_2", "k_17", "nested", "bin", "missing"
+    };
+
+    for (size_t prefix = 0; prefix <= obj_buf.size(); ++prefix) {
+        const BufferView tv(obj_buf.data(), prefix);
+        const legacy::BufferViewLegacy lv(obj_buf.data(), prefix);
+        EXPECT_EQ(tv.arr_size(0), lv.arr_size(0)) << "prefix=" << prefix;
+        for (std::string_view k : probe_keys) {
+            compare_object_key_all_ops(tv, lv, 0, HashedKey(k),
+                                       "obj_trunc prefix=" + std::to_string(prefix) + " key=" + std::string(k));
+        }
+    }
+
+    // 2. Complex split Array buffer
+    Buffer arr_buf(4096);
+    arr_buf.init_array();
+    for (uint32_t i = 0; i < 18; ++i) {
+        if (i % 2 == 0) arr_buf.arr_append_i64(0, static_cast<int64_t>(i) * 13);
+        else arr_buf.arr_append_str(0, "item_" + std::to_string(i));
+    }
+
+    for (size_t prefix = 0; prefix <= arr_buf.size(); ++prefix) {
+        const BufferView tv(arr_buf.data(), prefix);
+        const legacy::BufferViewLegacy lv(arr_buf.data(), prefix);
+        EXPECT_EQ(tv.arr_size(0), lv.arr_size(0)) << "arr_prefix=" << prefix;
+        for (uint32_t idx : {0u, 1u, 7u, 17u, 18u}) {
+            compare_array_index_all_ops(tv, lv, 0, idx,
+                                        "arr_trunc prefix=" + std::to_string(prefix) + " idx=" + std::to_string(idx));
+        }
+    }
+}
+
+// ============================================================================
+// Wave 2 Adversarial Corruption Tests
+// ============================================================================
+
+TEST(TelosDifferentialOracle, Wave2AdversarialCorruptionSafeRejection) {
+    // 1. Mutated key_count > 7 (bits 3..5 of size_kc set, e.g., 0x0F = 15)
+    {
+        Buffer buf(512);
+        buf.init_object();
+        buf.set_i64(0, "a", 42);
+        std::vector<uint8_t> raw(buf.data(), buf.data() + buf.size());
+        auto* root = reinterpret_cast<PackedNodeLayout*>(raw.data());
+        root->size_kc |= 0x0Fu; // raw 6-bit key_count == 15 > 7!
+
+        const auto hit = telos_shim::find_key(raw.data(), raw.size(), 0, "a", utils::djb2_hash("a"));
+        EXPECT_FALSE(hit.ok);
+        EXPECT_EQ(hit.err, -2);
+
+        const BufferView tv(raw.data(), raw.size());
+        EXPECT_EQ(tv.get_type_noexcept(0, "a"), Type::Invalid);
+        EXPECT_FALSE(tv.try_get_i64(0, "a").has_value());
+    }
+    {
+        Buffer buf(512);
+        buf.init_array();
+        buf.arr_append_i64(0, 99);
+        std::vector<uint8_t> raw(buf.data(), buf.data() + buf.size());
+        auto* root = reinterpret_cast<PackedNodeLayout*>(raw.data());
+        root->size_kc |= 0x08u; // raw 6-bit key_count == 9 > 7!
+
+        const auto hit = telos_shim::find_arr(raw.data(), raw.size(), 0, 0);
+        EXPECT_FALSE(hit.ok);
+        EXPECT_EQ(hit.err, -2);
+    }
+
+    // 2. Cyclic child_ofs pointing back to root_ofs (proves depth < 10 termination & Err(-4))
+    for (Type root_ty : {Type::Object, Type::Array}) {
+        std::vector<uint8_t> cyclic(2 * config::node_size, 0);
+        MutableNodeView n0(reinterpret_cast<PackedNodeLayout*>(cyclic.data()));
+        n0.set_gen_type(1, root_ty);
+        n0.set_key_count(0);
+        n0.set_child_offset(0, static_cast<uint32_t>(config::node_size));
+
+        MutableNodeView n1(reinterpret_cast<PackedNodeLayout*>(cyclic.data() + config::node_size));
+        n1.set_gen_type(1, root_ty);
+        n1.set_key_count(0);
+        n1.set_child_offset(0, static_cast<uint32_t>(config::node_size)); // self-cycle!
+
+        const BufferView tv(cyclic.data(), cyclic.size());
+        const legacy::BufferViewLegacy lv(cyclic.data(), cyclic.size());
+
+        if (root_ty == Type::Object) {
+            const auto hit = telos_shim::find_key(cyclic.data(), cyclic.size(), 0, "loop", utils::djb2_hash("loop"));
+            EXPECT_FALSE(hit.ok);
+            EXPECT_EQ(hit.err, -4);
+            EXPECT_EQ(tv.get_type_noexcept(0, "loop"), Type::Invalid);
+            EXPECT_EQ(lv.get_type_noexcept(0, "loop"), Type::Invalid);
+            EXPECT_THROW((void)tv.get_type(0, "loop"), lite3cpp::exception);
+            EXPECT_THROW((void)lv.get_type(0, "loop"), lite3cpp::exception);
+            EXPECT_THROW((void)tv.get_i64(0, "loop"), lite3cpp::exception);
+            EXPECT_THROW((void)lv.get_i64(0, "loop"), lite3cpp::exception);
+        } else {
+            const auto hit = telos_shim::find_arr(cyclic.data(), cyclic.size(), 0, 0);
+            EXPECT_FALSE(hit.ok);
+            EXPECT_EQ(hit.err, -4);
+            EXPECT_FALSE(tv.arr_try_get_i64(0, 0).has_value());
+            EXPECT_FALSE(lv.arr_try_get_i64(0, 0).has_value());
+            EXPECT_THROW((void)tv.arr_get_type(0, 0), lite3cpp::exception);
+            EXPECT_THROW((void)lv.arr_get_type(0, 0), lite3cpp::exception);
+            EXPECT_THROW((void)tv.arr_get_i64(0, 0), lite3cpp::exception);
+            EXPECT_THROW((void)lv.arr_get_i64(0, 0), lite3cpp::exception);
+        }
+    }
+
+    // 3. OOB kv_ofs & OOB child_ofs
+    {
+        std::vector<uint8_t> oob(config::node_size, 0);
+        MutableNodeView n0(reinterpret_cast<PackedNodeLayout*>(oob.data()));
+        n0.set_gen_type(1, Type::Object);
+        n0.set_key_count(1);
+        n0.set_hash(0, utils::djb2_hash("boom"));
+        n0.set_kv_offset(0, 0xFFFFFFFFu);
+        n0.set_child_offset(0, 0xFFFF0000u);
+        n0.set_child_offset(1, 0xFFFF0000u);
+
+        const BufferView tv(oob.data(), oob.size());
+        const legacy::BufferViewLegacy lv(oob.data(), oob.size());
+        compare_object_key_all_ops(tv, lv, 0, "boom", "oob_kv");
+        compare_object_key_all_ops(tv, lv, 0, "other", "oob_child");
+        EXPECT_FALSE(telos_shim::find_key(oob.data(), oob.size(), 0, "boom", utils::djb2_hash("boom")).ok);
+        EXPECT_FALSE(telos_shim::find_key(oob.data(), oob.size(), 0, "other", utils::djb2_hash("other")).ok);
+    }
+
+    // 4. Wrong val_type tag & truncated string/bytes length prefix
+    {
+        // Construct raw value payloads at ofs=0 to test every decoder directly
+        std::array<uint8_t, 16> bad_tag{};
+        bad_tag[0] = 0xFFu; // invalid type tag
+        EXPECT_FALSE(telos_shim::read_bool(bad_tag.data(), bad_tag.size(), 0).has_value());
+        EXPECT_FALSE(telos_shim::read_i64(bad_tag.data(), bad_tag.size(), 0).has_value());
+        EXPECT_FALSE(telos_shim::read_f64(bad_tag.data(), bad_tag.size(), 0).has_value());
+        EXPECT_FALSE(telos_shim::read_str(bad_tag.data(), bad_tag.size(), 0).has_value());
+        EXPECT_FALSE(telos_shim::read_bytes(bad_tag.data(), bad_tag.size(), 0).has_value());
+
+        // String tag with length 0x7FFFFFFF > remaining buffer
+        std::array<uint8_t, 16> trunc_str{};
+        trunc_str[0] = static_cast<uint8_t>(Type::String);
+        uint32_t huge = 0x7FFFFFFFu;
+        std::memcpy(trunc_str.data() + 1, &huge, 4);
+        EXPECT_FALSE(telos_shim::read_str(trunc_str.data(), trunc_str.size(), 0).has_value());
+        EXPECT_FALSE(telos_shim::read_bytes(trunc_str.data(), trunc_str.size(), 0).has_value());
+
+        // Bytes tag with length 12 when only 11 payload bytes remain
+        std::array<uint8_t, 16> trunc_bytes{};
+        trunc_bytes[0] = static_cast<uint8_t>(Type::Bytes);
+        uint32_t twelve = 12u;
+        std::memcpy(trunc_bytes.data() + 1, &twelve, 4);
+        EXPECT_FALSE(telos_shim::read_bytes(trunc_bytes.data(), trunc_bytes.size(), 0).has_value());
+        uint32_t eleven = 11u;
+        std::memcpy(trunc_bytes.data() + 1, &eleven, 4);
+        auto ok_bytes = telos_shim::read_bytes(trunc_bytes.data(), trunc_bytes.size(), 0);
+        ASSERT_TRUE(ok_bytes.has_value());
+        EXPECT_EQ(ok_bytes->size(), 11u);
+    }
+
+    // 5. Shim null-pointer & kMaxSliceLen guards
+    {
+        EXPECT_FALSE(telos_shim::find_key(nullptr, 128, 0, "a", 1u).ok);
+        EXPECT_FALSE(telos_shim::find_key_by_name(nullptr, 128, 0, "a").ok);
+        EXPECT_FALSE(telos_shim::find_arr(nullptr, 128, 0, 0u).ok);
+        EXPECT_FALSE(telos_shim::read_bool(nullptr, 16, 0).has_value());
+        EXPECT_FALSE(telos_shim::read_i64(nullptr, 16, 0).has_value());
+        EXPECT_FALSE(telos_shim::read_f64(nullptr, 16, 0).has_value());
+        EXPECT_FALSE(telos_shim::read_str(nullptr, 16, 0).has_value());
+        EXPECT_FALSE(telos_shim::read_bytes(nullptr, 16, 0).has_value());
+        EXPECT_FALSE(telos_shim::arr_size(nullptr, 128, 0).has_value());
+
+        const uint8_t dummy = 0;
+        const size_t over_max = telos_shim::kMaxSliceLen + 1u;
+        EXPECT_FALSE(telos_shim::find_key(&dummy, over_max, 0, "a", 1u).ok);
+        EXPECT_FALSE(telos_shim::find_arr(&dummy, over_max, 0, 0u).ok);
+        EXPECT_FALSE(telos_shim::read_i64(&dummy, over_max, 0).has_value());
+        EXPECT_FALSE(telos_shim::arr_size(&dummy, over_max, 0).has_value());
+    }
+}
+
+} // namespace

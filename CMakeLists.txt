@@ -90,6 +90,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR LITE3CPP_BUILD_TESTS)
     target_link_libraries(lite3-cpp_test PRIVATE lite3-cpp gtest_main)
     add_test(NAME lite3-cpp_test COMMAND lite3-cpp_test)
 
+    if(LITE3CPP_USE_TELOS)
+        add_executable(test_telos_differential
+            test/test_telos_differential.cpp
+        )
+        target_link_libraries(test_telos_differential PRIVATE lite3-cpp gtest_main)
+        add_test(NAME test_telos_differential COMMAND test_telos_differential)
+    endif()
+
     add_executable(observability_example examples/observability_example.cpp)
     target_link_libraries(observability_example PRIVATE lite3-cpp)
 

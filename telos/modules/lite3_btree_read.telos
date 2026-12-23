@@ -1,0 +1,461 @@
+(module "lite3_btree_read"
+  (ir_version 5)
+
+  (import "lite3_hash" (as "h"))
+  (import "lite3_key_tag" (as "kt"))
+  (import "lite3_node_layout" (as "nl"))
+
+  ; Value lookup hit: val_ofs points to the 1-byte Type tag; payload starts at val_ofs + 1.
+  (struct "Lite3TelosLookupHit"
+    (vis public)
+    (field val_ofs i64)
+    (field val_type u8))
+
+  ; Zero-copy byte span for String / Bytes payloads inside the source buffer.
+  (struct "Lite3TelosByteSpan"
+    (vis public)
+    (field ofs i64)
+    (field len i64))
+
+  ; Type enum values matching include/node.hpp:
+  ;   0=Null, 1=Bool, 2=Int64, 3=Float64, 4=Bytes, 5=String, 6=Object, 7=Array, 8=Invalid
+  (fn "fn:is_valid_value_type"
+    (name "is_valid_value_type")
+    (export_c false)
+    (vis private)
+    (params (raw_type u32))
+    (ret bool)
+    (effects pure)
+    (body
+      (if (lt (var raw_type) (u32 8))
+        (then
+          (ret (bool true))))
+      (ret (bool false))))
+
+  ; Lexicographical unsigned-byte comparison matching std::string_view::compare (memcmp).
+  ; Returns -1 if existing < key, 0 if equal, +1 if existing > key.
+  (fn "fn:compare_buf_key"
+    (name "compare_buf_key")
+    (export_c false)
+    (vis private)
+    (params (buf (slice u8)) (key_ofs i64) (existing_len i64) (key (slice u8)))
+    (ret i32)
+    (effects read_mem)
+    (requires (and (gte (var key_ofs) (i64 0))
+                   (and (gte (var existing_len) (i64 0))
+                        (and (lte (var key_ofs) (slice_len (var buf)))
+                             (lte (var existing_len) (sub (slice_len (var buf)) (var key_ofs)))))))
+    (body
+      (let key_len i64 (slice_len (var key)))
+      (let min_len i64 (var existing_len))
+      (if (lt (var key_len) (var min_len))
+        (then
+          (set min_len (var key_len))))
+      (let j i64 (i64 0))
+      (while (lt (var j) (var min_len))
+        (invariant (and (gte (var j) (i64 0)) (lte (var j) (var min_len))))
+        (decreases (sub (var min_len) (var j)))
+        (body
+          (let a u32 (cast u32 (slice_index (var buf) (add (var key_ofs) (var j)))))
+          (let b u32 (cast u32 (slice_index (var key) (var j))))
+          (if (lt (var a) (var b))
+            (then
+              (ret (i32 -1))))
+          (if (gt (var a) (var b))
+            (then
+              (ret (i32 1))))
+          (set j (add (var j) (i64 1)))))
+      (if (lt (var existing_len) (var key_len))
+        (then
+          (ret (i32 -1))))
+      (if (gt (var existing_len) (var key_len))
+        (then
+          (ret (i32 1))))
+      (ret (i32 0))))
+
+  ; Object B-tree lookup matching lite3cpp::lookup_noexcept_t<false>.
+  ; Error codes:
+  ;   -1 = not found (or invalid root / non-object root / erased tombstone)
+  ;   -2 = corrupt node/tag/offset (e.g., key_count > 7, OOB child/kv offset, corrupt key tag)
+  ;   -4 = corrupt B-tree: max height exceeded (depth > tree_height_max = 9)
+  (fn "fn:lite3_telos_find_key"
+    (name "lite3_telos_find_key")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:760" "sha256:63adefc92ea66107076d3c956132084dbc6d4557405229f7f9da9be4c6d4b3a1" "lite3cpp::lookup_noexcept_t<false>")
+    (params (buf (slice u8)) (root_ofs i64) (key (slice u8)) (key_hash u32))
+    (ret (result (struct "Lite3TelosLookupHit") i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (lt (var buf_len) (i64 96))
+        (then
+          (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -1)))))
+      (let max_node_ofs i64 (sub (var buf_len) (i64 96)))
+      (if (or (lt (var root_ofs) (i64 0)) (gt (var root_ofs) (var max_node_ofs)))
+        (then
+          (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -1)))))
+      (let node_ofs i64 (var root_ofs))
+      (let depth i32 (i32 0))
+      (while (lt (var depth) (i32 10))
+        (invariant (and (gte (var depth) (i32 0))
+                        (and (lte (var depth) (i32 10))
+                             (and (gte (var node_ofs) (i64 0))
+                                  (lte (var node_ofs) (var max_node_ofs))))))
+        (decreases (sub (i32 10) (var depth)))
+        (body
+          (let nt u32 (cast u32 (call "nl::fn:node_type" (var buf) (var node_ofs))))
+          (if (neq (var nt) (u32 6))
+            (then
+              (if (eq (var depth) (i32 0))
+                (then
+                  (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -1))))
+                (else
+                  (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -2)))))))
+          (let kc_raw u32 (call "nl::fn:node_key_count_raw" (var buf) (var node_ofs)))
+          (if (gt (var kc_raw) (u32 7))
+            (then
+              (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -2)))))
+          (let count i64 (cast i64 (call "nl::fn:node_key_count" (var buf) (var node_ofs))))
+          (let i i64 (i64 0))
+          (let scan_flag i64 (i64 1))
+          (while (and (eq (var scan_flag) (i64 1)) (lt (var i) (var count)))
+            (invariant (and (gte (var i) (i64 0))
+                            (and (lte (var i) (var count))
+                                 (and (gte (var scan_flag) (i64 0))
+                                      (lte (var scan_flag) (i64 1))))))
+            (decreases (add (mul (sub (var count) (var i)) (i64 2)) (var scan_flag)))
+            (body
+              (let h_i u32 (call "nl::fn:node_hash_at" (var buf) (var node_ofs) (var i)))
+              (if (lt (var h_i) (var key_hash))
+                (then
+                  (set i (add (var i) (i64 1))))
+                (else
+                  (set scan_flag (i64 0))))))
+          (let probe_flag i64 (i64 1))
+          (while (and (eq (var probe_flag) (i64 1)) (lt (var i) (var count)))
+            (invariant (and (gte (var i) (i64 0))
+                            (and (lte (var i) (var count))
+                                 (and (gte (var probe_flag) (i64 0))
+                                      (lte (var probe_flag) (i64 1))))))
+            (decreases (add (mul (sub (var count) (var i)) (i64 2)) (var probe_flag)))
+            (body
+              (let h_cur u32 (call "nl::fn:node_hash_at" (var buf) (var node_ofs) (var i)))
+              (if (neq (var h_cur) (var key_hash))
+                (then
+                  (set probe_flag (i64 0)))
+                (else
+                  (let vo i64 (cast i64 (call "nl::fn:node_kv_ofs_at" (var buf) (var node_ofs) (var i))))
+                  (if (lt (var vo) (i64 0))
+                    (then
+                      (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -2)))))
+                  (match (call "kt::fn:lite3_telos_decode_key_tag" (var buf) (var vo))
+                    (arm "Ok" dec
+                      (let klen_i64 i64 (cast i64 (field (var dec) klen_with_null)))
+                      (let tb_i64 i64 (cast i64 (field (var dec) tag_bytes)))
+                      (if (or (lt (var klen_i64) (i64 1))
+                              (or (lt (var tb_i64) (i64 1)) (gt (var tb_i64) (i64 4))))
+                        (then
+                          (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -2)))))
+                      (if (gt (var vo) (sub (var buf_len) (var tb_i64)))
+                        (then
+                          (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -2)))))
+                      (let key_ofs i64 (add (var vo) (var tb_i64)))
+                      (if (gt (var klen_i64) (sub (var buf_len) (var key_ofs)))
+                        (then
+                          (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -2)))))
+                      (let existing_len i64 (sub (var klen_i64) (i64 1)))
+                      (let kcmp i32 (call "fn:compare_buf_key" (var buf) (var key_ofs) (var existing_len) (var key)))
+                      (if (eq (var kcmp) (i32 0))
+                        (then
+                          (let val_ofs i64 (add (var key_ofs) (var klen_i64)))
+                          (if (gte (var val_ofs) (var buf_len))
+                            (then
+                              (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -2)))))
+                          (let raw_type u8 (slice_index (var buf) (var val_ofs)))
+                          (if (not (call "fn:is_valid_value_type" (cast u32 (var raw_type))))
+                            (then
+                              (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -1)))))
+                          (ret (ok (struct "Lite3TelosLookupHit") i32
+                                   (struct_init "Lite3TelosLookupHit" (var val_ofs) (var raw_type)))))
+                        (else
+                          (if (lt (var kcmp) (i32 0))
+                            (then
+                              (set i (add (var i) (i64 1))))
+                            (else
+                              (set probe_flag (i64 0)))))))
+                    (arm "Err" e
+                      (let _err i32 (var e))
+                      (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -2)))))))))
+          (let c0 u32 (call "nl::fn:node_child_ofs_at" (var buf) (var node_ofs) (i64 0)))
+          (if (eq (var c0) (u32 0))
+            (then
+              (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -1)))))
+          (let next_u32 u32 (call "nl::fn:node_child_ofs_at" (var buf) (var node_ofs) (var i)))
+          (if (eq (var next_u32) (u32 0))
+            (then
+              (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -1)))))
+          (let next_ofs i64 (cast i64 (var next_u32)))
+          (if (or (lt (var next_ofs) (i64 0)) (gt (var next_ofs) (var max_node_ofs)))
+            (then
+              (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -2)))))
+          (if (gte (var depth) (i32 9))
+            (then
+              (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -4)))))
+          (set node_ofs (var next_ofs))
+          (set depth (add (var depth) (i32 1)))))
+      (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -4)))))
+
+  ; Convenience unhashed object lookup composing Wave 1 lite3_hash with Wave 2 lite3_btree_read.
+  (fn "fn:lite3_telos_find_key_by_name"
+    (name "lite3_telos_find_key_by_name")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:760" "sha256:63adefc92ea66107076d3c956132084dbc6d4557405229f7f9da9be4c6d4b3a1" "lite3cpp::lookup_noexcept_t<false>")
+    (params (buf (slice u8)) (root_ofs i64) (key (slice u8)))
+    (ret (result (struct "Lite3TelosLookupHit") i32))
+    (effects read_mem)
+    (body
+      (let kh u32 (call "h::fn:lite3_telos_djb2_hash" (var key)))
+      (ret (call "fn:lite3_telos_find_key" (var buf) (var root_ofs) (var key) (var kh)))))
+
+  ; Array B-tree lookup matching lite3cpp::lookup_noexcept_t<true>.
+  ; Error codes match lite3_telos_find_key (-1 not found, -2 corrupt, -4 max height exceeded).
+  (fn "fn:lite3_telos_find_arr"
+    (name "lite3_telos_find_arr")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:760" "sha256:63adefc92ea66107076d3c956132084dbc6d4557405229f7f9da9be4c6d4b3a1" "lite3cpp::lookup_noexcept_t<true>")
+    (params (buf (slice u8)) (root_ofs i64) (index u32))
+    (ret (result (struct "Lite3TelosLookupHit") i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (lt (var buf_len) (i64 96))
+        (then
+          (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -1)))))
+      (let max_node_ofs i64 (sub (var buf_len) (i64 96)))
+      (if (or (lt (var root_ofs) (i64 0)) (gt (var root_ofs) (var max_node_ofs)))
+        (then
+          (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -1)))))
+      (let node_ofs i64 (var root_ofs))
+      (let depth i32 (i32 0))
+      (while (lt (var depth) (i32 10))
+        (invariant (and (gte (var depth) (i32 0))
+                        (and (lte (var depth) (i32 10))
+                             (and (gte (var node_ofs) (i64 0))
+                                  (lte (var node_ofs) (var max_node_ofs))))))
+        (decreases (sub (i32 10) (var depth)))
+        (body
+          (let nt u32 (cast u32 (call "nl::fn:node_type" (var buf) (var node_ofs))))
+          (if (neq (var nt) (u32 7))
+            (then
+              (if (eq (var depth) (i32 0))
+                (then
+                  (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -1))))
+                (else
+                  (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -2)))))))
+          (let kc_raw u32 (call "nl::fn:node_key_count_raw" (var buf) (var node_ofs)))
+          (if (gt (var kc_raw) (u32 7))
+            (then
+              (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -2)))))
+          (let count i64 (cast i64 (call "nl::fn:node_key_count" (var buf) (var node_ofs))))
+          (let i i64 (i64 0))
+          (let scan_flag i64 (i64 1))
+          (while (and (eq (var scan_flag) (i64 1)) (lt (var i) (var count)))
+            (invariant (and (gte (var i) (i64 0))
+                            (and (lte (var i) (var count))
+                                 (and (gte (var scan_flag) (i64 0))
+                                      (lte (var scan_flag) (i64 1))))))
+            (decreases (add (mul (sub (var count) (var i)) (i64 2)) (var scan_flag)))
+            (body
+              (let h_i u32 (call "nl::fn:node_hash_at" (var buf) (var node_ofs) (var i)))
+              (if (lt (var h_i) (var index))
+                (then
+                  (set i (add (var i) (i64 1))))
+                (else
+                  (set scan_flag (i64 0))))))
+          (if (lt (var i) (var count))
+            (then
+              (let h_hit u32 (call "nl::fn:node_hash_at" (var buf) (var node_ofs) (var i)))
+              (if (eq (var h_hit) (var index))
+                (then
+                  (let val_ofs i64 (cast i64 (call "nl::fn:node_kv_ofs_at" (var buf) (var node_ofs) (var i))))
+                  (if (or (lt (var val_ofs) (i64 0)) (gte (var val_ofs) (var buf_len)))
+                    (then
+                      (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -2)))))
+                  (let raw_type u8 (slice_index (var buf) (var val_ofs)))
+                  (if (not (call "fn:is_valid_value_type" (cast u32 (var raw_type))))
+                    (then
+                      (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -1)))))
+                  (ret (ok (struct "Lite3TelosLookupHit") i32
+                           (struct_init "Lite3TelosLookupHit" (var val_ofs) (var raw_type))))))))
+          (let c0 u32 (call "nl::fn:node_child_ofs_at" (var buf) (var node_ofs) (i64 0)))
+          (if (eq (var c0) (u32 0))
+            (then
+              (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -1)))))
+          (let next_u32 u32 (call "nl::fn:node_child_ofs_at" (var buf) (var node_ofs) (var i)))
+          (if (eq (var next_u32) (u32 0))
+            (then
+              (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -1)))))
+          (let next_ofs i64 (cast i64 (var next_u32)))
+          (if (or (lt (var next_ofs) (i64 0)) (gt (var next_ofs) (var max_node_ofs)))
+            (then
+              (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -2)))))
+          (if (gte (var depth) (i32 9))
+            (then
+              (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -4)))))
+          (set node_ofs (var next_ofs))
+          (set depth (add (var depth) (i32 1)))))
+      (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -4)))))
+
+  ; Typed value decoders (val_ofs points to the 1-byte Type tag).
+  ; Error codes: -2 = type tag mismatch, -3 = truncated / out-of-bounds value.
+  (fn "fn:lite3_telos_read_bool"
+    (name "lite3_telos_read_bool")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:1766" "sha256:e0530aa09622c52eaf15a283e578ac3735daba62a3e166d4982e2ea68f0d302b" "lite3cpp::decode_bool_noexcept")
+    (params (buf (slice u8)) (val_ofs i64))
+    (ret (result bool i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (or (lt (var val_ofs) (i64 0)) (gte (var val_ofs) (var buf_len)))
+        (then
+          (ret (err bool i32 (i32 -3)))))
+      (let tag u32 (cast u32 (slice_index (var buf) (var val_ofs))))
+      (if (neq (var tag) (u32 1))
+        (then
+          (ret (err bool i32 (i32 -2)))))
+      (if (gt (i64 2) (sub (var buf_len) (var val_ofs)))
+        (then
+          (ret (err bool i32 (i32 -3)))))
+      (let raw u32 (cast u32 (slice_index (var buf) (add (var val_ofs) (i64 1)))))
+      (ret (ok bool i32 (neq (var raw) (u32 0))))))
+
+  (fn "fn:lite3_telos_read_i64"
+    (name "lite3_telos_read_i64")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:1780" "sha256:8432c0d2fee0af8c6b1ac26e8c4ff47de3b8a6074eb10999b541e94f66c4979c" "lite3cpp::decode_i64_noexcept")
+    (params (buf (slice u8)) (val_ofs i64))
+    (ret (result i64 i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (or (lt (var val_ofs) (i64 0)) (gte (var val_ofs) (var buf_len)))
+        (then
+          (ret (err i64 i32 (i32 -3)))))
+      (let tag u32 (cast u32 (slice_index (var buf) (var val_ofs))))
+      (if (neq (var tag) (u32 2))
+        (then
+          (ret (err i64 i32 (i32 -2)))))
+      (if (gt (i64 9) (sub (var buf_len) (var val_ofs)))
+        (then
+          (ret (err i64 i32 (i32 -3)))))
+      (ret (ok i64 i32 (call "nl::fn:read_i64_le" (var buf) (add (var val_ofs) (i64 1)))))))
+
+  (fn "fn:lite3_telos_read_f64_bits"
+    (name "lite3_telos_read_f64_bits")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:1794" "sha256:0ed6d2de2db48556bf2d9dc7d0f588b686c69751b0356928761889d996123fb2" "lite3cpp::decode_f64_noexcept")
+    (params (buf (slice u8)) (val_ofs i64))
+    (ret (result u64 i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (or (lt (var val_ofs) (i64 0)) (gte (var val_ofs) (var buf_len)))
+        (then
+          (ret (err u64 i32 (i32 -3)))))
+      (let tag u32 (cast u32 (slice_index (var buf) (var val_ofs))))
+      (if (neq (var tag) (u32 3))
+        (then
+          (ret (err u64 i32 (i32 -2)))))
+      (if (gt (i64 9) (sub (var buf_len) (var val_ofs)))
+        (then
+          (ret (err u64 i32 (i32 -3)))))
+      (ret (ok u64 i32 (call "nl::fn:read_u64_le" (var buf) (add (var val_ofs) (i64 1)))))))
+
+  (fn "fn:lite3_telos_read_str_span"
+    (name "lite3_telos_read_str_span")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:1808" "sha256:5e48fd28111dbdef63bc4736d8ea51778ff8b667cd5e2d8b4692d98b69140637" "lite3cpp::decode_str_noexcept")
+    (params (buf (slice u8)) (val_ofs i64))
+    (ret (result (struct "Lite3TelosByteSpan") i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (or (lt (var val_ofs) (i64 0)) (gte (var val_ofs) (var buf_len)))
+        (then
+          (ret (err (struct "Lite3TelosByteSpan") i32 (i32 -3)))))
+      (let tag u32 (cast u32 (slice_index (var buf) (var val_ofs))))
+      (if (neq (var tag) (u32 5))
+        (then
+          (ret (err (struct "Lite3TelosByteSpan") i32 (i32 -2)))))
+      (if (gt (i64 5) (sub (var buf_len) (var val_ofs)))
+        (then
+          (ret (err (struct "Lite3TelosByteSpan") i32 (i32 -3)))))
+      (let sz i64 (cast i64 (call "nl::fn:read_u32_le" (var buf) (add (var val_ofs) (i64 1)))))
+      (let data_ofs i64 (add (var val_ofs) (i64 5)))
+      (if (or (lt (var sz) (i64 0)) (gt (var sz) (sub (var buf_len) (var data_ofs))))
+        (then
+          (ret (err (struct "Lite3TelosByteSpan") i32 (i32 -3)))))
+      (ret (ok (struct "Lite3TelosByteSpan") i32
+               (struct_init "Lite3TelosByteSpan" (var data_ofs) (var sz))))))
+
+  (fn "fn:lite3_telos_read_bytes_span"
+    (name "lite3_telos_read_bytes_span")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:1826" "sha256:de6e068741fb50399a5f741ad2ae5532f43b8d26e835f5b4417b86f04e40f128" "lite3cpp::decode_bytes_noexcept")
+    (params (buf (slice u8)) (val_ofs i64))
+    (ret (result (struct "Lite3TelosByteSpan") i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (or (lt (var val_ofs) (i64 0)) (gte (var val_ofs) (var buf_len)))
+        (then
+          (ret (err (struct "Lite3TelosByteSpan") i32 (i32 -3)))))
+      (let tag u32 (cast u32 (slice_index (var buf) (var val_ofs))))
+      (if (neq (var tag) (u32 4))
+        (then
+          (ret (err (struct "Lite3TelosByteSpan") i32 (i32 -2)))))
+      (if (gt (i64 5) (sub (var buf_len) (var val_ofs)))
+        (then
+          (ret (err (struct "Lite3TelosByteSpan") i32 (i32 -3)))))
+      (let sz i64 (cast i64 (call "nl::fn:read_u32_le" (var buf) (add (var val_ofs) (i64 1)))))
+      (let data_ofs i64 (add (var val_ofs) (i64 5)))
+      (if (or (lt (var sz) (i64 0)) (gt (var sz) (sub (var buf_len) (var data_ofs))))
+        (then
+          (ret (err (struct "Lite3TelosByteSpan") i32 (i32 -3)))))
+      (ret (ok (struct "Lite3TelosByteSpan") i32
+               (struct_init "Lite3TelosByteSpan" (var data_ofs) (var sz))))))
+
+  (fn "fn:lite3_telos_arr_size"
+    (name "lite3_telos_arr_size")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:2408" "sha256:9e5224e298dd2d3425b05dc3b7d07e7811b9e36cc8b4ebf6d943ff616e77b07f" "lite3cpp::BufferView::arr_size")
+    (params (buf (slice u8)) (root_ofs i64))
+    (ret (result u32 i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (lt (var buf_len) (i64 96))
+        (then
+          (ret (err u32 i32 (i32 -1)))))
+      (let max_node_ofs i64 (sub (var buf_len) (i64 96)))
+      (if (or (lt (var root_ofs) (i64 0)) (gt (var root_ofs) (var max_node_ofs)))
+        (then
+          (ret (err u32 i32 (i32 -1)))))
+      (let nt u32 (cast u32 (call "nl::fn:node_type" (var buf) (var root_ofs))))
+      (if (neq (var nt) (u32 7))
+        (then
+          (ret (err u32 i32 (i32 -2)))))
+      (ret (ok u32 i32 (call "nl::fn:node_size" (var buf) (var root_ofs))))))
+
+  (test "test:valid_type_null" (target "fn:is_valid_value_type") (args (u32 0)) (expect (bool true)))
+  (test "test:valid_type_invalid" (target "fn:is_valid_value_type") (args (u32 8)) (expect (bool false))))

@@ -5,9 +5,11 @@
 
 #include "lite3_telos.h"
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -123,6 +125,192 @@ inline bool decode_key_tag(const uint8_t* base,
     klen_with_null = res.payload.ok.klen_with_null;
     tag_bytes = static_cast<size_t>(res.payload.ok.tag_bytes);
     return true;
+}
+
+// ============================================================================
+// Wave 2: Verified 96-byte PackedNodeLayout & B-tree Read / Value Decoders
+// ============================================================================
+
+struct LookupHit {
+    size_t val_ofs = 0;
+    uint8_t val_type = 8; // Type::Invalid
+    int32_t err = -1;
+    bool ok = false;
+};
+
+inline LookupHit find_key(const uint8_t* base,
+                          size_t bound,
+                          size_t root_ofs,
+                          std::string_view key,
+                          uint32_t key_hash) noexcept {
+    if ((base == nullptr && bound > 0) || bound > kMaxSliceLen ||
+        root_ofs > kMaxSliceLen || key.size() > kMaxSliceLen ||
+        (key.data() == nullptr && !key.empty())) [[unlikely]] {
+        return LookupHit{0, 8, -1, false};
+    }
+    const auto res = ::lite3_telos_find_key(
+        make_slice(base, bound),
+        static_cast<int64_t>(root_ofs),
+        make_slice(key),
+        key_hash);
+    if (res.tag != 0) {
+        return LookupHit{0, 8, res.payload.err, false};
+    }
+    return LookupHit{
+        static_cast<size_t>(res.payload.ok.val_ofs),
+        res.payload.ok.val_type,
+        0,
+        true,
+    };
+}
+
+inline LookupHit find_key_by_name(const uint8_t* base,
+                                  size_t bound,
+                                  size_t root_ofs,
+                                  std::string_view key) noexcept {
+    if ((base == nullptr && bound > 0) || bound > kMaxSliceLen ||
+        root_ofs > kMaxSliceLen || key.size() > kMaxSliceLen ||
+        (key.data() == nullptr && !key.empty())) [[unlikely]] {
+        return LookupHit{0, 8, -1, false};
+    }
+    const auto res = ::lite3_telos_find_key_by_name(
+        make_slice(base, bound),
+        static_cast<int64_t>(root_ofs),
+        make_slice(key));
+    if (res.tag != 0) {
+        return LookupHit{0, 8, res.payload.err, false};
+    }
+    return LookupHit{
+        static_cast<size_t>(res.payload.ok.val_ofs),
+        res.payload.ok.val_type,
+        0,
+        true,
+    };
+}
+
+inline LookupHit find_arr(const uint8_t* base,
+                          size_t bound,
+                          size_t root_ofs,
+                          uint32_t index) noexcept {
+    if ((base == nullptr && bound > 0) || bound > kMaxSliceLen ||
+        root_ofs > kMaxSliceLen) [[unlikely]] {
+        return LookupHit{0, 8, -1, false};
+    }
+    const auto res = ::lite3_telos_find_arr(
+        make_slice(base, bound),
+        static_cast<int64_t>(root_ofs),
+        index);
+    if (res.tag != 0) {
+        return LookupHit{0, 8, res.payload.err, false};
+    }
+    return LookupHit{
+        static_cast<size_t>(res.payload.ok.val_ofs),
+        res.payload.ok.val_type,
+        0,
+        true,
+    };
+}
+
+inline std::optional<bool> read_bool(const uint8_t* base,
+                                     size_t bound,
+                                     size_t val_ofs) noexcept {
+    if ((base == nullptr && bound > 0) || bound > kMaxSliceLen ||
+        val_ofs > kMaxSliceLen) [[unlikely]] {
+        return std::nullopt;
+    }
+    const auto res = ::lite3_telos_read_bool(
+        make_slice(base, bound), static_cast<int64_t>(val_ofs));
+    if (res.tag != 0) {
+        return std::nullopt;
+    }
+    return res.payload.ok;
+}
+
+inline std::optional<int64_t> read_i64(const uint8_t* base,
+                                       size_t bound,
+                                       size_t val_ofs) noexcept {
+    if ((base == nullptr && bound > 0) || bound > kMaxSliceLen ||
+        val_ofs > kMaxSliceLen) [[unlikely]] {
+        return std::nullopt;
+    }
+    const auto res = ::lite3_telos_read_i64(
+        make_slice(base, bound), static_cast<int64_t>(val_ofs));
+    if (res.tag != 0) {
+        return std::nullopt;
+    }
+    return res.payload.ok;
+}
+
+inline std::optional<uint64_t> read_f64_bits(const uint8_t* base,
+                                             size_t bound,
+                                             size_t val_ofs) noexcept {
+    if ((base == nullptr && bound > 0) || bound > kMaxSliceLen ||
+        val_ofs > kMaxSliceLen) [[unlikely]] {
+        return std::nullopt;
+    }
+    const auto res = ::lite3_telos_read_f64_bits(
+        make_slice(base, bound), static_cast<int64_t>(val_ofs));
+    if (res.tag != 0) {
+        return std::nullopt;
+    }
+    return res.payload.ok;
+}
+
+inline std::optional<double> read_f64(const uint8_t* base,
+                                      size_t bound,
+                                      size_t val_ofs) noexcept {
+    const auto bits = read_f64_bits(base, bound, val_ofs);
+    if (!bits.has_value()) {
+        return std::nullopt;
+    }
+    return std::bit_cast<double>(*bits);
+}
+
+inline std::optional<std::string_view> read_str(const uint8_t* base,
+                                                size_t bound,
+                                                size_t val_ofs) noexcept {
+    if (base == nullptr || bound > kMaxSliceLen || val_ofs > kMaxSliceLen) [[unlikely]] {
+        return std::nullopt;
+    }
+    const auto res = ::lite3_telos_read_str_span(
+        make_slice(base, bound), static_cast<int64_t>(val_ofs));
+    if (res.tag != 0) {
+        return std::nullopt;
+    }
+    return std::string_view(
+        reinterpret_cast<const char*>(base + static_cast<size_t>(res.payload.ok.ofs)),
+        static_cast<size_t>(res.payload.ok.len));
+}
+
+inline std::optional<std::span<const std::byte>> read_bytes(const uint8_t* base,
+                                                            size_t bound,
+                                                            size_t val_ofs) noexcept {
+    if (base == nullptr || bound > kMaxSliceLen || val_ofs > kMaxSliceLen) [[unlikely]] {
+        return std::nullopt;
+    }
+    const auto res = ::lite3_telos_read_bytes_span(
+        make_slice(base, bound), static_cast<int64_t>(val_ofs));
+    if (res.tag != 0) {
+        return std::nullopt;
+    }
+    return std::span<const std::byte>{
+        reinterpret_cast<const std::byte*>(base + static_cast<size_t>(res.payload.ok.ofs)),
+        static_cast<size_t>(res.payload.ok.len)};
+}
+
+inline std::optional<uint32_t> arr_size(const uint8_t* base,
+                                        size_t bound,
+                                        size_t root_ofs) noexcept {
+    if ((base == nullptr && bound > 0) || bound > kMaxSliceLen ||
+        root_ofs > kMaxSliceLen) [[unlikely]] {
+        return std::nullopt;
+    }
+    const auto res = ::lite3_telos_arr_size(
+        make_slice(base, bound), static_cast<int64_t>(root_ofs));
+    if (res.tag != 0) {
+        return std::nullopt;
+    }
+    return res.payload.ok;
 }
 
 } // namespace lite3cpp::telos_shim

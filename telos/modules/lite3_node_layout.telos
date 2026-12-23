@@ -1,0 +1,244 @@
+(module "lite3_node_layout"
+  (ir_version 5)
+
+  ; Pure scalar bitfield unpackers matching include/config.hpp & include/node.hpp
+  ; PackedNodeLayout (96 bytes, #pragma pack(1)):
+  ;   +0..+3   : gen_type    (gen = gen_type >> 8, type = gen_type & 0xFF)
+  ;   +4..+31  : hashes[7]   (7 * 4B)
+  ;   +32..+35 : size_kc     (size = size_kc >> 6, key_count = size_kc & 0x07, reserved bits 3..5)
+  ;   +36..+63 : kv_ofs[7]   (7 * 4B)
+  ;   +64..+95 : child_ofs[8](8 * 4B)
+
+  (fn "fn:unpack_node_gen"
+    (name "unpack_node_gen")
+    (export_c false)
+    (vis public)
+    (params (gen_type u32))
+    (ret u32)
+    (effects pure)
+    (body
+      (ret (>> (var gen_type) (u32 8)))))
+
+  (fn "fn:unpack_node_type"
+    (name "unpack_node_type")
+    (export_c false)
+    (vis public)
+    (params (gen_type u32))
+    (ret u32)
+    (effects pure)
+    (ensures (lte (var result) (u32 255)))
+    (body
+      (ret (& (var gen_type) (u32 255)))))
+
+  (fn "fn:unpack_node_size"
+    (name "unpack_node_size")
+    (export_c false)
+    (vis public)
+    (params (size_kc u32))
+    (ret u32)
+    (effects pure)
+    (body
+      (ret (>> (var size_kc) (u32 6)))))
+
+  (fn "fn:unpack_node_key_count"
+    (name "unpack_node_key_count")
+    (export_c false)
+    (vis public)
+    (params (size_kc u32))
+    (ret u32)
+    (effects pure)
+    (ensures (lte (var result) (u32 7)))
+    (body
+      (ret (& (var size_kc) (u32 7)))))
+
+  (fn "fn:unpack_node_key_count_raw"
+    (name "unpack_node_key_count_raw")
+    (export_c false)
+    (vis public)
+    (params (size_kc u32))
+    (ret u32)
+    (effects pure)
+    (ensures (lte (var result) (u32 63)))
+    (body
+      (ret (& (var size_kc) (u32 63)))))
+
+  (fn "fn:read_u32_le"
+    (name "read_u32_le")
+    (export_c false)
+    (vis public)
+    (origin "include/packed_node_layout.hpp:16" "sha256:c7a48c89bea55c77d511889de56de72f0d8a9762b2ce9a89e84f5db26cf5ca8f" "lite3cpp::PackedNodeLayout")
+    (params (buf (slice u8)) (ofs i64))
+    (ret u32)
+    (effects read_mem)
+    (requires (and (gte (var ofs) (i64 0))
+                   (and (gte (slice_len (var buf)) (i64 4))
+                        (lte (var ofs) (sub (slice_len (var buf)) (i64 4))))))
+    (body
+      (let b0 u32 (cast u32 (slice_index (var buf) (var ofs))))
+      (let b1 u32 (cast u32 (slice_index (var buf) (add (var ofs) (i64 1)))))
+      (let b2 u32 (cast u32 (slice_index (var buf) (add (var ofs) (i64 2)))))
+      (let b3 u32 (cast u32 (slice_index (var buf) (add (var ofs) (i64 3)))))
+      (ret (| (| (var b0) (<< (var b1) (u32 8)))
+              (| (<< (var b2) (u32 16)) (<< (var b3) (u32 24)))))))
+
+  (fn "fn:read_u64_le"
+    (name "read_u64_le")
+    (export_c false)
+    (vis public)
+    (origin "src/buffer.cpp:1794" "sha256:0ed6d2de2db48556bf2d9dc7d0f588b686c69751b0356928761889d996123fb2" "lite3cpp::decode_f64_noexcept")
+    (params (buf (slice u8)) (ofs i64))
+    (ret u64)
+    (effects read_mem)
+    (requires (and (gte (var ofs) (i64 0))
+                   (and (gte (slice_len (var buf)) (i64 8))
+                        (lte (var ofs) (sub (slice_len (var buf)) (i64 8))))))
+    (body
+      (let lo u32 (call "fn:read_u32_le" (var buf) (var ofs)))
+      (let hi u32 (call "fn:read_u32_le" (var buf) (add (var ofs) (i64 4))))
+      (ret (| (cast u64 (var lo)) (<< (cast u64 (var hi)) (u64 32))))))
+
+  (fn "fn:read_i64_le"
+    (name "read_i64_le")
+    (export_c false)
+    (vis public)
+    (origin "src/buffer.cpp:1780" "sha256:8432c0d2fee0af8c6b1ac26e8c4ff47de3b8a6074eb10999b541e94f66c4979c" "lite3cpp::decode_i64_noexcept")
+    (params (buf (slice u8)) (ofs i64))
+    (ret i64)
+    (effects read_mem)
+    (requires (and (gte (var ofs) (i64 0))
+                   (and (gte (slice_len (var buf)) (i64 8))
+                        (lte (var ofs) (sub (slice_len (var buf)) (i64 8))))))
+    (body
+      (let bits u64 (call "fn:read_u64_le" (var buf) (var ofs)))
+      (ret (cast i64 (var bits)))))
+
+  (fn "fn:node_gen"
+    (name "node_gen")
+    (export_c false)
+    (vis public)
+    (origin "include/node.hpp:41" "sha256:83a2fc36602c0878483601923d992bef534bf189e121179989a0cc3e2edde954" "lite3cpp::NodeView::generation")
+    (params (buf (slice u8)) (ofs i64))
+    (ret u32)
+    (effects read_mem)
+    (requires (and (gte (var ofs) (i64 0))
+                   (and (gte (slice_len (var buf)) (i64 96))
+                        (lte (var ofs) (sub (slice_len (var buf)) (i64 96))))))
+    (body
+      (let gt u32 (call "fn:read_u32_le" (var buf) (var ofs)))
+      (ret (call "fn:unpack_node_gen" (var gt)))))
+
+  (fn "fn:node_type"
+    (name "node_type")
+    (export_c false)
+    (vis public)
+    (origin "include/node.hpp:45" "sha256:bad9f2ce43142e5828606c67a16338029b54a0609a18438379fd370e10d1e6d1" "lite3cpp::NodeView::type")
+    (params (buf (slice u8)) (ofs i64))
+    (ret u8)
+    (effects read_mem)
+    (requires (and (gte (var ofs) (i64 0))
+                   (and (gte (slice_len (var buf)) (i64 96))
+                        (lte (var ofs) (sub (slice_len (var buf)) (i64 96))))))
+    (body
+      (let gt u32 (call "fn:read_u32_le" (var buf) (var ofs)))
+      (ret (cast u8 (call "fn:unpack_node_type" (var gt))))))
+
+  (fn "fn:node_size"
+    (name "node_size")
+    (export_c false)
+    (vis public)
+    (origin "include/node.hpp:50" "sha256:364cda1dac55227af040d3e3bb01259f6aeb0ced7eeea669f177322ee23dff0a" "lite3cpp::NodeView::size")
+    (params (buf (slice u8)) (ofs i64))
+    (ret u32)
+    (effects read_mem)
+    (requires (and (gte (var ofs) (i64 0))
+                   (and (gte (slice_len (var buf)) (i64 96))
+                        (lte (var ofs) (sub (slice_len (var buf)) (i64 96))))))
+    (body
+      (let sk u32 (call "fn:read_u32_le" (var buf) (add (var ofs) (i64 32))))
+      (ret (call "fn:unpack_node_size" (var sk)))))
+
+  (fn "fn:node_key_count"
+    (name "node_key_count")
+    (export_c false)
+    (vis public)
+    (origin "include/node.hpp:54" "sha256:6818ccda03340277b6f3dec4e86871ea383462172feba5118874e057d6a0fc62" "lite3cpp::NodeView::key_count")
+    (params (buf (slice u8)) (ofs i64))
+    (ret u32)
+    (effects read_mem)
+    (requires (and (gte (var ofs) (i64 0))
+                   (and (gte (slice_len (var buf)) (i64 96))
+                        (lte (var ofs) (sub (slice_len (var buf)) (i64 96))))))
+    (ensures (lte (var result) (u32 7)))
+    (body
+      (let sk u32 (call "fn:read_u32_le" (var buf) (add (var ofs) (i64 32))))
+      (ret (call "fn:unpack_node_key_count" (var sk)))))
+
+  (fn "fn:node_key_count_raw"
+    (name "node_key_count_raw")
+    (export_c false)
+    (vis public)
+    (origin "include/node.hpp:54" "sha256:6818ccda03340277b6f3dec4e86871ea383462172feba5118874e057d6a0fc62" "lite3cpp::NodeView::key_count")
+    (params (buf (slice u8)) (ofs i64))
+    (ret u32)
+    (effects read_mem)
+    (requires (and (gte (var ofs) (i64 0))
+                   (and (gte (slice_len (var buf)) (i64 96))
+                        (lte (var ofs) (sub (slice_len (var buf)) (i64 96))))))
+    (ensures (lte (var result) (u32 63)))
+    (body
+      (let sk u32 (call "fn:read_u32_le" (var buf) (add (var ofs) (i64 32))))
+      (ret (call "fn:unpack_node_key_count_raw" (var sk)))))
+
+  (fn "fn:node_hash_at"
+    (name "node_hash_at")
+    (export_c false)
+    (vis public)
+    (origin "include/node.hpp:58" "sha256:c7a48c89bea55c77d511889de56de72f0d8a9762b2ce9a89e84f5db26cf5ca8f" "lite3cpp::NodeView::get_hash")
+    (params (buf (slice u8)) (ofs i64) (idx i64))
+    (ret u32)
+    (effects read_mem)
+    (requires (and (gte (var ofs) (i64 0))
+                   (and (gte (slice_len (var buf)) (i64 96))
+                        (and (lte (var ofs) (sub (slice_len (var buf)) (i64 96)))
+                             (and (gte (var idx) (i64 0)) (lt (var idx) (i64 7)))))))
+    (body
+      (let field_ofs i64 (add (add (var ofs) (i64 4)) (mul (var idx) (i64 4))))
+      (ret (call "fn:read_u32_le" (var buf) (var field_ofs)))))
+
+  (fn "fn:node_kv_ofs_at"
+    (name "node_kv_ofs_at")
+    (export_c false)
+    (vis public)
+    (origin "include/node.hpp:60" "sha256:f2f6574950813ef8445825f18ccbb189009b93c6a564e6f99a8ed5871c4c7735" "lite3cpp::NodeView::get_kv_offset")
+    (params (buf (slice u8)) (ofs i64) (idx i64))
+    (ret u32)
+    (effects read_mem)
+    (requires (and (gte (var ofs) (i64 0))
+                   (and (gte (slice_len (var buf)) (i64 96))
+                        (and (lte (var ofs) (sub (slice_len (var buf)) (i64 96)))
+                             (and (gte (var idx) (i64 0)) (lt (var idx) (i64 7)))))))
+    (body
+      (let field_ofs i64 (add (add (var ofs) (i64 36)) (mul (var idx) (i64 4))))
+      (ret (call "fn:read_u32_le" (var buf) (var field_ofs)))))
+
+  (fn "fn:node_child_ofs_at"
+    (name "node_child_ofs_at")
+    (export_c false)
+    (vis public)
+    (origin "include/node.hpp:62" "sha256:8283da2bf44db64919f7421ad769517d7a17ec4885f42fb24bfa140503b3d2b9" "lite3cpp::NodeView::get_child_offset")
+    (params (buf (slice u8)) (ofs i64) (idx i64))
+    (ret u32)
+    (effects read_mem)
+    (requires (and (gte (var ofs) (i64 0))
+                   (and (gte (slice_len (var buf)) (i64 96))
+                        (and (lte (var ofs) (sub (slice_len (var buf)) (i64 96)))
+                             (and (gte (var idx) (i64 0)) (lt (var idx) (i64 8)))))))
+    (body
+      (let field_ofs i64 (add (add (var ofs) (i64 64)) (mul (var idx) (i64 4))))
+      (ret (call "fn:read_u32_le" (var buf) (var field_ofs)))))
+
+  (test "test:unpack_gen" (target "fn:unpack_node_gen") (args (u32 1030)) (expect (u32 4)))
+  (test "test:unpack_type" (target "fn:unpack_node_type") (args (u32 262)) (expect (u32 6)))
+  (test "test:unpack_size" (target "fn:unpack_node_size") (args (u32 645)) (expect (u32 10)))
+  (test "test:unpack_kc" (target "fn:unpack_node_key_count") (args (u32 645)) (expect (u32 5)))
+  (test "test:unpack_kc_raw" (target "fn:unpack_node_key_count_raw") (args (u32 655)) (expect (u32 15))))
