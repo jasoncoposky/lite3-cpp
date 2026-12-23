@@ -21,7 +21,7 @@ namespace lite3cpp::utils {
 // Throws std::runtime_error if the input string is not a valid hex string.
 std::vector<std::byte> hex_decode(std::string_view hex_string);
 
-// Encodes a span of bytes into a lowercase hexadecimal string using a 512-byte LUT.
+// Encodes a span of bytes into a lowercase hexadecimal string.
 std::string hex_encode(std::span<const std::byte> data);
 
 } // namespace lite3cpp::utils

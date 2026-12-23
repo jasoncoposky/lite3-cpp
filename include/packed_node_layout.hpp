@@ -56,7 +56,7 @@ namespace lite3cpp {
 
     inline bool decode_key_tag(const uint8_t* base, size_t bound, size_t vo,
                                uint32_t& klen_with_null, size_t& tag_bytes) noexcept {
-        if (vo >= bound) [[unlikely]] return false;
+        if (base == nullptr || vo >= bound) [[unlikely]] return false;
         const uint8_t first = base[vo];
         const size_t tb = static_cast<size_t>(first & 0x03u) + 1u;
         uint32_t klen;
@@ -89,7 +89,10 @@ namespace lite3cpp {
 
     inline size_t encode_key_tag(uint8_t* dst, size_t key_len) noexcept {
 #ifdef LITE3CPP_USE_TELOS
-        const size_t cap = telos_shim::key_tag_byte_count(static_cast<uint32_t>(key_len + 1));
+        if (dst == nullptr || key_len > 0x3FFFFFFEu) [[unlikely]] {
+            return 0u;
+        }
+        const size_t cap = legacy::key_tag_byte_count(key_len + 1u);
         const auto res = telos_shim::encode_key_tag(dst, cap, key_len);
         return (res.tag == 0) ? static_cast<size_t>(res.payload.ok) : 0u;
 #else

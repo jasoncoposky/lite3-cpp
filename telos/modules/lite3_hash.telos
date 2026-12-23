@@ -1,7 +1,7 @@
 (module "lite3_hash"
   (ir_version 5)
 
-  ; Single DJB2 byte step with signed-char sign extension (matches x86_64/arm64 signed char).
+  ; Single DJB2 byte step with signed-char sign extension (matches x86_64 signed char).
   (fn "fn:djb2_step"
     (name "djb2_step")
     (export_c false)

@@ -1,7 +1,7 @@
 (module "lite3_key_tag"
   (ir_version 5)
 
-  (struct "KeyTagDecoded"
+  (struct "Lite3TelosKeyTagDecoded"
     (vis public)
     (field klen_with_null u32)
     (field tag_bytes u64))
@@ -27,6 +27,8 @@
           (ret (u64 3))))
       (ret (u64 4))))
 
+  ; Key-tag varint encoder matching lite3cpp::encode_key_tag.
+  ; Error codes: -1 = key_len > 0x3FFFFFFE (exceeds 30-bit klen_with_null), -3 = dst buffer too small.
   (fn "fn:lite3_telos_encode_key_tag"
     (name "lite3_telos_encode_key_tag")
     (export_c true)
@@ -36,6 +38,9 @@
     (ret (result u64 i32))
     (effects write_mem)
     (body
+      (if (gt (var key_len) (u64 1073741822))
+        (then
+          (ret (err u64 i32 (i32 -1)))))
       (let klen u32 (cast u32 (add (var key_len) (u64 1))))
       (if (lt (var klen) (u32 64))
         (then
@@ -67,13 +72,13 @@
     (vis public)
     (origin "include/packed_node_layout.hpp:50" "sha256:d302e3ad87689a1e576ee09d6381d5b24ad835ce9cb93acf7ff28b633d34197d" "lite3cpp::decode_key_tag")
     (params (buf (slice u8)) (vo i64))
-    (ret (result (struct "KeyTagDecoded") i32))
+    (ret (result (struct "Lite3TelosKeyTagDecoded") i32))
     (effects read_mem)
     (body
       (let bound i64 (slice_len (var buf)))
       (if (or (lt (var vo) (i64 0)) (gte (var vo) (var bound)))
         (then
-          (ret (err (struct "KeyTagDecoded") i32 (i32 -1)))))
+          (ret (err (struct "Lite3TelosKeyTagDecoded") i32 (i32 -1)))))
       (let first u8 (slice_index (var buf) (var vo)))
       (let tb_i64 i64 (add (cast i64 (& (cast u32 (var first)) (u32 3))) (i64 1)))
       (let klen u32 (u32 0))
@@ -84,7 +89,7 @@
           (let avail i64 (sub (var bound) (var vo)))
           (if (gt (var tb_i64) (var avail))
             (then
-              (ret (err (struct "KeyTagDecoded") i32 (i32 -1)))))
+              (ret (err (struct "Lite3TelosKeyTagDecoded") i32 (i32 -1)))))
           (let raw u32 (cast u32 (var first)))
           (let b i64 (i64 1))
           (while (lt (var b) (var tb_i64))
@@ -99,12 +104,12 @@
           (set klen (>> (var raw) (u32 2)))))
       (if (eq (var klen) (u32 0))
         (then
-          (ret (err (struct "KeyTagDecoded") i32 (i32 -1)))))
+          (ret (err (struct "Lite3TelosKeyTagDecoded") i32 (i32 -1)))))
       (let rem i64 (sub (sub (var bound) (var vo)) (var tb_i64)))
       (if (gt (cast i64 (var klen)) (var rem))
         (then
-          (ret (err (struct "KeyTagDecoded") i32 (i32 -1)))))
-      (ret (ok (struct "KeyTagDecoded") i32 (struct_init "KeyTagDecoded" (var klen) (cast u64 (var tb_i64)))))))
+          (ret (err (struct "Lite3TelosKeyTagDecoded") i32 (i32 -1)))))
+      (ret (ok (struct "Lite3TelosKeyTagDecoded") i32 (struct_init "Lite3TelosKeyTagDecoded" (var klen) (cast u64 (var tb_i64)))))))
 
   (test "test:tag_1b" (target "fn:lite3_telos_key_tag_byte_count") (args (u64 63)) (expect (u64 1)))
   (test "test:tag_2b" (target "fn:lite3_telos_key_tag_byte_count") (args (u64 64)) (expect (u64 2)))

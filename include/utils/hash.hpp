@@ -7,7 +7,7 @@
 #include <type_traits>
 
 #ifdef LITE3CPP_USE_TELOS
-#include "lite3_telos_shim.hpp"
+#include "../lite3_telos_shim.hpp"
 #endif
 
 namespace lite3cpp {
@@ -16,7 +16,8 @@ namespace legacy {
 constexpr uint32_t djb2_hash(std::string_view key) noexcept {
   uint32_t hash = 5381;
   for (char c : key) {
-    hash = ((hash << 5) + hash) + static_cast<uint32_t>(static_cast<int>(c));
+    hash = ((hash << 5) + hash) +
+           static_cast<uint32_t>(static_cast<int>(static_cast<signed char>(c)));
   }
   return hash;
 }

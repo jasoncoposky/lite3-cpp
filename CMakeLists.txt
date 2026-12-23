@@ -39,7 +39,12 @@ if(LITE3CPP_DISABLE_OBSERVABILITY)
 endif()
 
 if(LITE3CPP_USE_TELOS)
-    set(TELOS_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../project_telos" CACHE PATH
+    if(DEFINED ENV{TELOS_ROOT} AND NOT "$ENV{TELOS_ROOT}" STREQUAL "")
+        set(_default_telos_root "$ENV{TELOS_ROOT}")
+    else()
+        set(_default_telos_root "${CMAKE_CURRENT_SOURCE_DIR}/../../project_telos")
+    endif()
+    set(TELOS_ROOT "${_default_telos_root}" CACHE PATH
         "Path to project_telos repository containing cmake/TelosMacros.cmake")
     set(_lite3_telos_macros "${TELOS_ROOT}/cmake/TelosMacros.cmake")
     if(NOT EXISTS "${_lite3_telos_macros}")
@@ -80,6 +85,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR LITE3CPP_BUILD_TESTS)
         test/test_json.cpp
         test/test_observability.cpp
         test/test_modern_api.cpp
+        test/test_telos_wave1_parity.cpp
     )
     target_link_libraries(lite3-cpp_test PRIVATE lite3-cpp gtest_main)
     add_test(NAME lite3-cpp_test COMMAND lite3-cpp_test)
