@@ -42,6 +42,9 @@
 
 # Build directories
 build/
+build-default/
+build-telos/
+build-cpp/
 build-test/
 build-compare/
 build_telos*

@@ -2,6 +2,21 @@
 ![Morphe logo](assets/lite3_cpp_logo.jpg)
 A Telos-verified, zero-copy C++20 B-tree serialization library (evolution of the [lite3.io](https://lite3.io/) format).
 
+## Quick Start
+
+```bash
+git clone https://github.com/jasoncoposky/lite3-cpp && cd lite3-cpp
+./bootstrap.sh
+```
+
+`./bootstrap.sh` automatically resolves `yyjson` (reusing a local sibling checkout when present or fetching `0.10.0` via CMake `FetchContent`), enables the Z3-verified Telos Waves 1–4 core when `TELOS_ROOT` / `telos` is available (gracefully falling back to pure C++20 otherwise), builds in Release mode, and runs CTest.
+
+You can also use CMake presets directly (`default`, `telos`, or `cpp-only`):
+
+```bash
+cmake --preset default && cmake --build --preset default && ctest --preset default
+```
+
 ## Features
 *   **Z3-Verified Telos Core (`telos/`, Waves 1–4)**: `main` runs on **8 formally verified Telos modules** (`lite3_hash`, `lite3_hex`, `lite3_key_tag`, `lite3_node_layout`, `lite3_btree_read`, `lite3_node_write`, `lite3_btree_write`, `lite3_iter`) with **1,801 Z3 verification conditions (VCs)** and **33/33 path-complete tests**, backed by an automatic C++ fallback (`LITE3CPP_USE_TELOS=OFF`, legacy C++ archived on branch `cpp`).
 *   **Zero-Breakage Morphe C++20 & CMake API**: Include `<morphe/morphe.hpp>` (`namespace morphe`, `morphe::Buffer`, `morphe::BufferView`, `morphe::Document`, `morphe::json`, `morphe::utils`, `morphe::literals`) and link `morphe::morphe` or `morphe` in CMake—while preserving 100% backward compatibility with `lite3-cpp` and `lite3cpp::*`.
@@ -51,6 +66,7 @@ High-performance applications can disable the observability subsystem at compile
 | :--- | :--- | :--- |
 | `MORPHE_USE_TELOS` / `LITE3CPP_USE_TELOS` | `AUTO` | Link the Z3-verified Telos Waves 1–4 static core (`telos/`, 8 modules, 1,801 VCs). `MORPHE_USE_TELOS` forwards into `LITE3CPP_USE_TELOS` when set. `AUTO` enables Telos when `TELOS_ROOT/cmake/TelosMacros.cmake` and the `telos` binary are available (falling back to C++ otherwise); `ON` requires Telos; `OFF` builds pure C++. |
 | `TELOS_ROOT` | `../../project_telos` | Path to `project_telos` containing `cmake/TelosMacros.cmake` (also respects `$ENV{TELOS_ROOT}`). |
+| `YYJSON_DIR` | `../../yyjson` (if present) | Optional path to a local `yyjson` checkout (also checks `../yyjson`); automatically fetches `yyjson 0.10.0` via `FetchContent` when absent. |
 | `LITE3CPP_DISABLE_OBSERVABILITY` | `ON` | If `ON`, all logging/metrics calls are no-ops. Set to `OFF` to enable. |
 | `LITE3CPP_BUILD_COMPARE_BENCHMARK` | `OFF` | Build the optional 6-library head-to-head comparison benchmark (`benchmark/compare_benchmark.cpp`). |
 

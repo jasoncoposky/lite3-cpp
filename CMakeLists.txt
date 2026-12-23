@@ -23,6 +23,42 @@ else()
     set(_lite3_effective_use_telos "${LITE3CPP_USE_TELOS}")
 endif()
 
+set(_morphe_default_yyjson_dir "")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../yyjson/src/yyjson.c")
+    set(_morphe_default_yyjson_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../yyjson")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../yyjson/src/yyjson.c")
+    set(_morphe_default_yyjson_dir "${CMAKE_CURRENT_SOURCE_DIR}/../yyjson")
+endif()
+set(YYJSON_DIR "${_morphe_default_yyjson_dir}" CACHE PATH
+    "Optional path to local yyjson checkout (falls back to FetchContent if absent)")
+
+set(_morphe_yyjson_src "")
+if(NOT "${YYJSON_DIR}" STREQUAL "")
+    if(EXISTS "${YYJSON_DIR}/src/yyjson.c")
+        set(_morphe_yyjson_src "${YYJSON_DIR}/src")
+    elseif(EXISTS "${YYJSON_DIR}/yyjson.c")
+        set(_morphe_yyjson_src "${YYJSON_DIR}")
+    endif()
+endif()
+
+if(EXISTS "${_morphe_yyjson_src}/yyjson.c")
+    message(STATUS "lite3-cpp: using local yyjson (${_morphe_yyjson_src})")
+else()
+    message(STATUS "lite3-cpp: local yyjson not found; fetching yyjson 0.10.0 via FetchContent")
+    include(FetchContent)
+    FetchContent_Declare(
+        yyjson
+        GIT_REPOSITORY https://github.com/ibireme/yyjson.git
+        GIT_TAG 0.10.0
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_GetProperties(yyjson)
+    if(NOT yyjson_POPULATED)
+        FetchContent_Populate(yyjson)
+    endif()
+    set(_morphe_yyjson_src "${yyjson_SOURCE_DIR}/src")
+endif()
+
 add_library(lite3-cpp STATIC
     src/buffer.cpp
     src/iterator.cpp
@@ -35,7 +71,7 @@ add_library(lite3-cpp STATIC
     src/utils/hash.cpp
     src/utils/hex.cpp
     src/observability.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../yyjson/src/yyjson.c
+    ${_morphe_yyjson_src}/yyjson.c
 )
 add_library(morphe ALIAS lite3-cpp)
 add_library(morphe::morphe ALIAS lite3-cpp)
@@ -43,7 +79,7 @@ add_library(morphe::morphe ALIAS lite3-cpp)
 target_include_directories(lite3-cpp PUBLIC 
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/utils>
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../yyjson/src>
+    $<BUILD_INTERFACE:${_morphe_yyjson_src}>
 )
 
 if(LITE3CPP_DISABLE_OBSERVABILITY)
@@ -222,7 +258,7 @@ if(LITE3CPP_BUILD_COMPARE_BENCHMARK)
     )
     target_include_directories(lite3_c_ref PRIVATE
         ${lite3_c_SOURCE_DIR}/lib
-        ${CMAKE_CURRENT_SOURCE_DIR}/../../yyjson/src
+        ${_morphe_yyjson_src}
     )
 
     add_executable(lite3-cpp_compare_benchmark

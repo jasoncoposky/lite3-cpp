@@ -1,0 +1,83 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "default",
+      "displayName": "Default (Release, Auto Telos)",
+      "description": "Release build with Ninja; auto-enables verified Telos Waves 1-4 core when available, else pure C++20 fallback",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-default",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LITE3CPP_BUILD_TESTS": "ON",
+        "LITE3CPP_USE_TELOS": "AUTO"
+      }
+    },
+    {
+      "name": "telos",
+      "displayName": "Telos Verified Core (Release)",
+      "description": "Release build with Ninja requiring the verified Telos Waves 1-4 core (LITE3CPP_USE_TELOS=ON)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-telos",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LITE3CPP_BUILD_TESTS": "ON",
+        "LITE3CPP_USE_TELOS": "ON"
+      }
+    },
+    {
+      "name": "cpp-only",
+      "displayName": "Pure C++ Fallback (Release)",
+      "description": "Release build with Ninja using the pure C++20 fallback without Telos (LITE3CPP_USE_TELOS=OFF)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-cpp",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LITE3CPP_BUILD_TESTS": "ON",
+        "LITE3CPP_USE_TELOS": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "default",
+      "configurePreset": "default"
+    },
+    {
+      "name": "telos",
+      "configurePreset": "telos"
+    },
+    {
+      "name": "cpp-only",
+      "configurePreset": "cpp-only"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "default",
+      "configurePreset": "default",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "telos",
+      "configurePreset": "telos",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cpp-only",
+      "configurePreset": "cpp-only",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}
