@@ -1,0 +1,633 @@
+(module "morphe_btree_read"
+  (ir_version 5)
+
+  (import "morphe_hash" (as "h"))
+  (import "morphe_key_tag" (as "kt"))
+  (import "morphe_node_layout" (as "nl"))
+
+  ; Value lookup hit: val_ofs points to the 1-byte Type tag; payload starts at val_ofs + 1.
+  (struct "MorpheLookupHit"
+    (vis public)
+    (field val_ofs i64)
+    (field val_type u8))
+
+  ; Zero-copy byte span for String / Bytes payloads inside the source buffer.
+  (struct "MorpheByteSpan"
+    (vis public)
+    (field ofs i64)
+    (field len i64))
+
+  ; Type enum values matching include/node.hpp:
+  ;   0=Null, 1=Bool, 2=Int64, 3=Float64, 4=Bytes, 5=String, 6=Object, 7=Array, 8=Invalid
+  (fn "fn:is_valid_value_type"
+    (name "is_valid_value_type")
+    (export_c false)
+    (vis private)
+    (params (raw_type u32))
+    (ret bool)
+    (effects pure)
+    (body
+      (if (lt (var raw_type) (u32 8))
+        (then
+          (ret (bool true))))
+      (ret (bool false))))
+
+  ; Loop-free O(1) word-level equality check for 4..16 byte keys (LTO AlwaysInlined into compare_buf_key).
+  (fn "fn:fast_eq_buf_key"
+    (name "fast_eq_buf_key")
+    (export_c false)
+    (vis private)
+    (params (buf (slice u8)) (key_ofs i64) (key (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (requires (and (gte (var key_ofs) (i64 0))
+                   (and (lte (var key_ofs) (slice_len (var buf)))
+                        (lte (slice_len (var key)) (sub (slice_len (var buf)) (var key_ofs))))))
+    (body
+      (let key_len i64 (slice_len (var key)))
+      (if (and (gte (var key_len) (i64 4)) (lte (var key_len) (i64 8)))
+        (then
+          (let tail4 i64 (sub (var key_len) (i64 4)))
+          (ret (and (eq (slice_load_u32_le (var buf) (var key_ofs))
+                        (slice_load_u32_le (var key) (i64 0)))
+                    (eq (slice_load_u32_le (var buf) (add (var key_ofs) (var tail4)))
+                        (slice_load_u32_le (var key) (var tail4)))))))
+      (if (and (gt (var key_len) (i64 8)) (lte (var key_len) (i64 16)))
+        (then
+          (let tail8 i64 (sub (var key_len) (i64 8)))
+          (ret (and (eq (slice_load_u64_le (var buf) (var key_ofs))
+                        (slice_load_u64_le (var key) (i64 0)))
+                    (eq (slice_load_u64_le (var buf) (add (var key_ofs) (var tail8)))
+                        (slice_load_u64_le (var key) (var tail8)))))))
+      (ret (bool false))))
+
+  ; Lexicographical unsigned-byte comparison matching std::string_view::compare (memcmp).
+  ; Returns -1 if existing < key, 0 if equal, +1 if existing > key.
+  (fn "fn:compare_buf_key"
+    (name "compare_buf_key")
+    (export_c false)
+    (vis private)
+    (params (buf (slice u8)) (key_ofs i64) (existing_len i64) (key (slice u8)))
+    (ret i32)
+    (effects read_mem)
+    (requires (and (gte (var key_ofs) (i64 0))
+                   (and (gte (var existing_len) (i64 0))
+                        (and (lte (var key_ofs) (slice_len (var buf)))
+                             (lte (var existing_len) (sub (slice_len (var buf)) (var key_ofs)))))))
+    (body
+      (let key_len i64 (slice_len (var key)))
+      (let min_len i64 (var existing_len))
+      (if (lt (var key_len) (var min_len))
+        (then
+          (set min_len (var key_len))))
+      (let j i64 (i64 0))
+      (while (lt (var j) (var min_len))
+        (invariant (and (gte (var j) (i64 0)) (lte (var j) (var min_len))))
+        (decreases (sub (var min_len) (var j)))
+        (body
+          (let a u32 (cast u32 (slice_index (var buf) (add (var key_ofs) (var j)))))
+          (let b u32 (cast u32 (slice_index (var key) (var j))))
+          (if (lt (var a) (var b))
+            (then
+              (ret (i32 -1))))
+          (if (gt (var a) (var b))
+            (then
+              (ret (i32 1))))
+          (set j (add (var j) (i64 1)))))
+      (if (lt (var existing_len) (var key_len))
+        (then
+          (ret (i32 -1))))
+      (if (gt (var existing_len) (var key_len))
+        (then
+          (ret (i32 1))))
+      (ret (i32 0))))
+
+  ; Cold/general hash-match probe (multi-byte key tags, <4B or >16B keys, and hash collisions).
+  ; Returns Ok(val_ofs, val_type < 8) on match, Ok(next_i, 255) to continue descending at child next_i,
+  ; or Err(-1 tombstone / -2 corrupt).
+  (fn "fn:probe_key_match_slow"
+    (name "probe_key_match_slow")
+    (export_c false)
+    (vis private)
+    (params (buf (slice u8)) (node_ofs i64) (count i64) (start_i i64) (key (slice u8)) (key_hash u32))
+    (ret (result (struct "MorpheLookupHit") i32))
+    (effects read_mem)
+    (requires
+      (and (gte (var node_ofs) (i64 0))
+      (and (lte (var node_ofs) (sub (slice_len (var buf)) (i64 96)))
+      (and (gte (var count) (i64 0))
+      (and (lte (var count) (i64 7))
+      (and (gte (var start_i) (i64 0))
+           (lte (var start_i) (var count))))))))
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (let i i64 (var start_i))
+      (let probe_flag i64 (i64 1))
+      (while (and (eq (var probe_flag) (i64 1)) (lt (var i) (var count)))
+        (invariant (and (gte (var i) (i64 0))
+                        (and (lte (var i) (var count))
+                             (and (gte (var probe_flag) (i64 0))
+                                  (lte (var probe_flag) (i64 1))))))
+        (decreases (add (mul (sub (var count) (var i)) (i64 2)) (var probe_flag)))
+        (body
+          (let h_cur u32 (call "nl::fn:node_hash_at" (var buf) (var node_ofs) (var i)))
+          (if (neq (var h_cur) (var key_hash))
+            (then
+              (set probe_flag (i64 0)))
+            (else
+              (let vo i64 (cast i64 (call "nl::fn:node_kv_ofs_at" (var buf) (var node_ofs) (var i))))
+              (if (lt (var vo) (i64 0))
+                (then
+                  (ret (err (struct "MorpheLookupHit") i32 (i32 -2)))))
+              (match (call "kt::fn:morphe_decode_key_tag" (var buf) (var vo))
+                (arm "Ok" dec
+                  (let klen_i64 i64 (cast i64 (field (var dec) klen_with_null)))
+                  (let tb_i64 i64 (cast i64 (field (var dec) tag_bytes)))
+                  (if (or (lt (var klen_i64) (i64 1))
+                          (or (lt (var tb_i64) (i64 1)) (gt (var tb_i64) (i64 4))))
+                    (then
+                      (ret (err (struct "MorpheLookupHit") i32 (i32 -2)))))
+                  (if (gt (var vo) (sub (var buf_len) (var tb_i64)))
+                    (then
+                      (ret (err (struct "MorpheLookupHit") i32 (i32 -2)))))
+                  (let key_ofs i64 (add (var vo) (var tb_i64)))
+                  (if (gt (var klen_i64) (sub (var buf_len) (var key_ofs)))
+                    (then
+                      (ret (err (struct "MorpheLookupHit") i32 (i32 -2)))))
+                  (let existing_len i64 (sub (var klen_i64) (i64 1)))
+                  (let kcmp i32 (call "fn:compare_buf_key" (var buf) (var key_ofs) (var existing_len) (var key)))
+                  (if (eq (var kcmp) (i32 0))
+                    (then
+                      (let val_ofs i64 (add (var key_ofs) (var klen_i64)))
+                      (if (gte (var val_ofs) (var buf_len))
+                        (then
+                          (ret (err (struct "MorpheLookupHit") i32 (i32 -2)))))
+                      (let raw_type u8 (slice_index (var buf) (var val_ofs)))
+                      (if (not (call "fn:is_valid_value_type" (cast u32 (var raw_type))))
+                        (then
+                          (ret (err (struct "MorpheLookupHit") i32 (i32 -1)))))
+                      (ret (ok (struct "MorpheLookupHit") i32
+                               (struct_init "MorpheLookupHit" (var val_ofs) (var raw_type)))))
+                    (else
+                      (if (lt (var kcmp) (i32 0))
+                        (then
+                          (set i (add (var i) (i64 1))))
+                        (else
+                          (set probe_flag (i64 0)))))))
+                (arm "Err" e
+                  (let _err i32 (var e))
+                  (ret (err (struct "MorpheLookupHit") i32 (i32 -2)))))))))
+      (ret (ok (struct "MorpheLookupHit") i32
+               (struct_init "MorpheLookupHit" (var i) (cast u8 (u32 255)))))))
+
+  ; Object B-tree lookup matching lite3cpp::lookup_noexcept_t<false>.
+  ; Intentional corruption-hardening beyond legacy lookup_noexcept_t on malformed wire buffers:
+  ;   1) Rejects non-zero reserved bits 3..5 in size_kc (kc_raw = size_kc & 0x3F > 7 -> Err(-2)).
+  ;   2) Validates node_type == Object (6) on every descended child node (depth > 0 -> Err(-2)),
+  ;      whereas legacy only checks entry root node_type. All valid lite3-cpp buffers satisfy both.
+  ; Error codes:
+  ;   -1 = not found (or invalid root / non-object root / erased tombstone)
+  ;   -2 = corrupt node/tag/offset (e.g., key_count > 7, bad child node_type, OOB offset, corrupt key tag)
+  ;   -4 = corrupt B-tree: max height exceeded (depth > tree_height_max = 9)
+  ; Private core object B-tree lookup (internalized & inlined by LTO across all callers).
+  (fn "fn:find_key_core"
+    (name "find_key_core")
+    (export_c false)
+    (vis private)
+    (params (buf (slice u8)) (root_ofs i64) (key (slice u8)) (key_hash u32))
+    (ret (result (struct "MorpheLookupHit") i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (lt (var buf_len) (i64 96))
+        (then
+          (ret (err (struct "MorpheLookupHit") i32 (i32 -1)))))
+      (let max_node_ofs i64 (sub (var buf_len) (i64 96)))
+      (if (or (lt (var root_ofs) (i64 0)) (gt (var root_ofs) (var max_node_ofs)))
+        (then
+          (ret (err (struct "MorpheLookupHit") i32 (i32 -1)))))
+      (let key_len i64 (slice_len (var key)))
+      (let node_ofs i64 (var root_ofs))
+      (let depth i32 (i32 0))
+      (while (lt (var depth) (i32 10))
+        (invariant (and (gte (var depth) (i32 0))
+                        (and (lte (var depth) (i32 10))
+                             (and (gte (var node_ofs) (i64 0))
+                                  (lte (var node_ofs) (var max_node_ofs))))))
+        (decreases (sub (i32 10) (var depth)))
+        (body
+          (let nt u32 (cast u32 (call "nl::fn:node_type" (var buf) (var node_ofs))))
+          (if (neq (var nt) (u32 6))
+            (then
+              (if (eq (var depth) (i32 0))
+                (then
+                  (ret (err (struct "MorpheLookupHit") i32 (i32 -1))))
+                (else
+                  (ret (err (struct "MorpheLookupHit") i32 (i32 -2)))))))
+          (let kc_raw u32 (call "nl::fn:node_key_count_raw" (var buf) (var node_ofs)))
+          (if (gt (var kc_raw) (u32 7))
+            (then
+              (ret (err (struct "MorpheLookupHit") i32 (i32 -2)))))
+          (let count i64 (cast i64 (var kc_raw)))
+          ; 3-step branchless binary search over sorted hashes[0..count-1] (0 <= count <= 7).
+          ; All 3 loads are unconditionally in-bounds inside the 96-byte node -> pure cmov, zero mispredicts!
+          (let i i64 (i64 0))
+          (let h3 u32 (slice_load_u32_le (var buf) (add (var node_ofs) (i64 16))))
+          (if (and (lte (i64 4) (var count)) (lt (var h3) (var key_hash)))
+            (then (set i (i64 4))))
+          (let h_m2 u32 (slice_load_u32_le (var buf) (add (add (var node_ofs) (i64 8)) (mul (var i) (i64 4)))))
+          (if (and (lte (add (var i) (i64 2)) (var count)) (lt (var h_m2) (var key_hash)))
+            (then (set i (add (var i) (i64 2)))))
+          (let h_m1 u32 (slice_load_u32_le (var buf) (add (add (var node_ofs) (i64 4)) (mul (var i) (i64 4)))))
+          (if (and (lte (add (var i) (i64 1)) (var count)) (lt (var h_m1) (var key_hash)))
+            (then (set i (add (var i) (i64 1)))))
+          (if (lt (var i) (var count))
+            (then
+              (if (eq (slice_load_u32_le (var buf) (add (add (var node_ofs) (i64 4)) (mul (var i) (i64 4))))
+                      (var key_hash))
+                (then
+                  (let vo i64 (cast i64 (slice_load_u32_le (var buf) (add (add (var node_ofs) (i64 36)) (mul (var i) (i64 4))))))
+                  (if (and (gte (var vo) (i64 0)) (lt (var vo) (var buf_len)))
+                    (then
+                      (let b0 u32 (cast u32 (slice_index (var buf) (var vo))))
+                      (if (eq (& (var b0) (u32 3)) (u32 0))
+                        (then
+                          (let klen_fast i64 (cast i64 (>> (var b0) (u32 2))))
+                          (let key_ofs_fast i64 (add (var vo) (i64 1)))
+                          (if (and (gte (var key_len) (i64 4))
+                                   (and (lte (var key_len) (i64 16))
+                                        (and (eq (var klen_fast) (add (var key_len) (i64 1)))
+                                             (lte (add (var klen_fast) (i64 1)) (sub (var buf_len) (var key_ofs_fast))))))
+                            (then
+                              (if (call "fn:fast_eq_buf_key" (var buf) (var key_ofs_fast) (var key))
+                                (then
+                                  (let val_ofs_f i64 (add (var key_ofs_fast) (var klen_fast)))
+                                  (let raw_type_f u8 (slice_index (var buf) (var val_ofs_f)))
+                                  (if (not (call "fn:is_valid_value_type" (cast u32 (var raw_type_f))))
+                                    (then (ret (err (struct "MorpheLookupHit") i32 (i32 -1)))))
+                                  (ret (ok (struct "MorpheLookupHit") i32
+                                           (struct_init "MorpheLookupHit" (var val_ofs_f) (var raw_type_f))))))))))))
+                  (match (call "fn:probe_key_match_slow" (var buf) (var node_ofs) (var count) (var i) (var key) (var key_hash))
+                    (arm "Ok" ph
+                      (if (eq (cast u32 (field (var ph) val_type)) (u32 255))
+                        (then
+                          (let ni i64 (field (var ph) val_ofs))
+                          (if (or (lt (var ni) (i64 0)) (gt (var ni) (var count)))
+                            (then (ret (err (struct "MorpheLookupHit") i32 (i32 -2)))))
+                          (set i (var ni)))
+                        (else
+                          (ret (ok (struct "MorpheLookupHit") i32 (var ph))))))
+                    (arm "Err" pe
+                      (ret (err (struct "MorpheLookupHit") i32 (var pe)))))))))
+          (let c0 u32 (call "nl::fn:node_child_ofs_at" (var buf) (var node_ofs) (i64 0)))
+          (if (eq (var c0) (u32 0))
+            (then
+              (ret (err (struct "MorpheLookupHit") i32 (i32 -1)))))
+          (let next_u32 u32 (call "nl::fn:node_child_ofs_at" (var buf) (var node_ofs) (var i)))
+          (if (eq (var next_u32) (u32 0))
+            (then
+              (ret (err (struct "MorpheLookupHit") i32 (i32 -1)))))
+          (let next_ofs i64 (cast i64 (var next_u32)))
+          (if (or (lt (var next_ofs) (i64 0)) (gt (var next_ofs) (var max_node_ofs)))
+            (then
+              (ret (err (struct "MorpheLookupHit") i32 (i32 -2)))))
+          (if (gte (var depth) (i32 9))
+            (then
+              (ret (err (struct "MorpheLookupHit") i32 (i32 -4)))))
+          (set node_ofs (var next_ofs))
+          (set depth (add (var depth) (i32 1)))))
+      (ret (err (struct "MorpheLookupHit") i32 (i32 -4)))))
+
+  (fn "fn:morphe_find_key"
+    (name "morphe_find_key")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:760" "sha256:63adefc92ea66107076d3c956132084dbc6d4557405229f7f9da9be4c6d4b3a1" "lite3cpp::lookup_noexcept_t<false>")
+    (params (buf (slice u8)) (root_ofs i64) (key (slice u8)) (key_hash u32))
+    (ret (result (struct "MorpheLookupHit") i32))
+    (effects read_mem)
+    (body
+      (ret (call "fn:find_key_core" (var buf) (var root_ofs) (var key) (var key_hash)))))
+
+  ; Convenience unhashed object lookup composing Wave 1 morphe_hash with Wave 2 find_key_core (zero PLT).
+  (fn "fn:morphe_find_key_by_name"
+    (name "morphe_find_key_by_name")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:760" "sha256:63adefc92ea66107076d3c956132084dbc6d4557405229f7f9da9be4c6d4b3a1" "lite3cpp::lookup_noexcept_t<false>")
+    (params (buf (slice u8)) (root_ofs i64) (key (slice u8)))
+    (ret (result (struct "MorpheLookupHit") i32))
+    (effects read_mem)
+    (body
+      (let kh u32 (call "h::fn:morphe_djb2_hash" (var key)))
+      (ret (call "fn:find_key_core" (var buf) (var root_ofs) (var key) (var kh)))))
+
+  ; Fused single-call lookup + decode for Int64 (error: -1 not found, -2 corrupt, -3 type mismatch, -4 max height).
+  (fn "fn:morphe_get_i64"
+    (name "morphe_get_i64")
+    (export_c true)
+    (vis public)
+    (params (buf (slice u8)) (root_ofs i64) (key (slice u8)) (key_hash u32))
+    (ret (result i64 i32))
+    (effects read_mem)
+    (body
+      (match (call "fn:find_key_core" (var buf) (var root_ofs) (var key) (var key_hash))
+        (arm "Ok" hit
+          (let vt u32 (cast u32 (field (var hit) val_type)))
+          (if (neq (var vt) (u32 2))
+            (then
+              (ret (err i64 i32 (i32 -3)))))
+          (let val_ofs i64 (field (var hit) val_ofs))
+          (let buf_len i64 (slice_len (var buf)))
+          (if (or (lt (var val_ofs) (i64 0)) (gt (i64 9) (sub (var buf_len) (var val_ofs))))
+            (then
+              (ret (err i64 i32 (i32 -2)))))
+          (ret (ok i64 i32 (cast i64 (call "nl::fn:read_u64_le" (var buf) (add (var val_ofs) (i64 1)))))))
+        (arm "Err" e
+          (ret (err i64 i32 (var e)))))))
+
+  ; Fused single-call lookup + decode for String span (error: -1 not found/type mismatch, -2 corrupt, -4 max height).
+  (fn "fn:morphe_get_str"
+    (name "morphe_get_str")
+    (export_c true)
+    (vis public)
+    (params (buf (slice u8)) (root_ofs i64) (key (slice u8)) (key_hash u32))
+    (ret (result (struct "MorpheByteSpan") i32))
+    (effects read_mem)
+    (body
+      (match (call "fn:find_key_core" (var buf) (var root_ofs) (var key) (var key_hash))
+        (arm "Ok" hit
+          (let vt u32 (cast u32 (field (var hit) val_type)))
+          (if (neq (var vt) (u32 5))
+            (then
+              (ret (err (struct "MorpheByteSpan") i32 (i32 -1)))))
+          (let val_ofs i64 (field (var hit) val_ofs))
+          (let buf_len i64 (slice_len (var buf)))
+          (if (or (lt (var val_ofs) (i64 0)) (gt (i64 5) (sub (var buf_len) (var val_ofs))))
+            (then
+              (ret (err (struct "MorpheByteSpan") i32 (i32 -2)))))
+          (let sz i64 (cast i64 (call "nl::fn:read_u32_le" (var buf) (add (var val_ofs) (i64 1)))))
+          (let data_ofs i64 (add (var val_ofs) (i64 5)))
+          (if (or (lt (var sz) (i64 0)) (gt (var sz) (sub (var buf_len) (var data_ofs))))
+            (then
+              (ret (err (struct "MorpheByteSpan") i32 (i32 -2)))))
+          (ret (ok (struct "MorpheByteSpan") i32
+                   (struct_init "MorpheByteSpan" (var data_ofs) (var sz)))))
+        (arm "Err" e
+          (ret (err (struct "MorpheByteSpan") i32 (var e)))))))
+
+  ; Array B-tree lookup matching lite3cpp::lookup_noexcept_t<true>.
+  ; Error codes match morphe_find_key (-1 not found, -2 corrupt, -4 max height exceeded).
+  (fn "fn:morphe_find_arr"
+    (name "morphe_find_arr")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:760" "sha256:63adefc92ea66107076d3c956132084dbc6d4557405229f7f9da9be4c6d4b3a1" "lite3cpp::lookup_noexcept_t<true>")
+    (params (buf (slice u8)) (root_ofs i64) (index u32))
+    (ret (result (struct "MorpheLookupHit") i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (lt (var buf_len) (i64 96))
+        (then
+          (ret (err (struct "MorpheLookupHit") i32 (i32 -1)))))
+      (let max_node_ofs i64 (sub (var buf_len) (i64 96)))
+      (if (or (lt (var root_ofs) (i64 0)) (gt (var root_ofs) (var max_node_ofs)))
+        (then
+          (ret (err (struct "MorpheLookupHit") i32 (i32 -1)))))
+      (let node_ofs i64 (var root_ofs))
+      (let depth i32 (i32 0))
+      (while (lt (var depth) (i32 10))
+        (invariant (and (gte (var depth) (i32 0))
+                        (and (lte (var depth) (i32 10))
+                             (and (gte (var node_ofs) (i64 0))
+                                  (lte (var node_ofs) (var max_node_ofs))))))
+        (decreases (sub (i32 10) (var depth)))
+        (body
+          (let nt u32 (cast u32 (call "nl::fn:node_type" (var buf) (var node_ofs))))
+          (if (neq (var nt) (u32 7))
+            (then
+              (if (eq (var depth) (i32 0))
+                (then
+                  (ret (err (struct "MorpheLookupHit") i32 (i32 -1))))
+                (else
+                  (ret (err (struct "MorpheLookupHit") i32 (i32 -2)))))))
+          (let kc_raw u32 (call "nl::fn:node_key_count_raw" (var buf) (var node_ofs)))
+          (if (gt (var kc_raw) (u32 7))
+            (then
+              (ret (err (struct "MorpheLookupHit") i32 (i32 -2)))))
+          (let count i64 (cast i64 (var kc_raw)))
+          (let i i64 (i64 0))
+          (let scan_flag i64 (i64 1))
+          (while (and (eq (var scan_flag) (i64 1)) (lt (var i) (var count)))
+            (invariant (and (gte (var i) (i64 0))
+                            (and (lte (var i) (var count))
+                                 (and (gte (var scan_flag) (i64 0))
+                                      (lte (var scan_flag) (i64 1))))))
+            (decreases (add (mul (sub (var count) (var i)) (i64 2)) (var scan_flag)))
+            (body
+              (let h_i u32 (call "nl::fn:node_hash_at" (var buf) (var node_ofs) (var i)))
+              (if (lt (var h_i) (var index))
+                (then
+                  (set i (add (var i) (i64 1))))
+                (else
+                  (set scan_flag (i64 0))))))
+          (if (lt (var i) (var count))
+            (then
+              (let h_hit u32 (call "nl::fn:node_hash_at" (var buf) (var node_ofs) (var i)))
+              (if (eq (var h_hit) (var index))
+                (then
+                  (let val_ofs i64 (cast i64 (call "nl::fn:node_kv_ofs_at" (var buf) (var node_ofs) (var i))))
+                  (if (or (lt (var val_ofs) (i64 0)) (gte (var val_ofs) (var buf_len)))
+                    (then
+                      (ret (err (struct "MorpheLookupHit") i32 (i32 -2)))))
+                  (let raw_type u8 (slice_index (var buf) (var val_ofs)))
+                  (if (not (call "fn:is_valid_value_type" (cast u32 (var raw_type))))
+                    (then
+                      (ret (err (struct "MorpheLookupHit") i32 (i32 -1)))))
+                  (ret (ok (struct "MorpheLookupHit") i32
+                           (struct_init "MorpheLookupHit" (var val_ofs) (var raw_type))))))))
+          (let c0 u32 (call "nl::fn:node_child_ofs_at" (var buf) (var node_ofs) (i64 0)))
+          (if (eq (var c0) (u32 0))
+            (then
+              (ret (err (struct "MorpheLookupHit") i32 (i32 -1)))))
+          (let next_u32 u32 (call "nl::fn:node_child_ofs_at" (var buf) (var node_ofs) (var i)))
+          (if (eq (var next_u32) (u32 0))
+            (then
+              (ret (err (struct "MorpheLookupHit") i32 (i32 -1)))))
+          (let next_ofs i64 (cast i64 (var next_u32)))
+          (if (or (lt (var next_ofs) (i64 0)) (gt (var next_ofs) (var max_node_ofs)))
+            (then
+              (ret (err (struct "MorpheLookupHit") i32 (i32 -2)))))
+          (if (gte (var depth) (i32 9))
+            (then
+              (ret (err (struct "MorpheLookupHit") i32 (i32 -4)))))
+          (set node_ofs (var next_ofs))
+          (set depth (add (var depth) (i32 1)))))
+      (ret (err (struct "MorpheLookupHit") i32 (i32 -4)))))
+
+  ; Typed value decoders (val_ofs points to the 1-byte Type tag).
+  ; Error codes: -2 = type tag mismatch, -3 = truncated / out-of-bounds value.
+  (fn "fn:morphe_read_bool"
+    (name "morphe_read_bool")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:1766" "sha256:e0530aa09622c52eaf15a283e578ac3735daba62a3e166d4982e2ea68f0d302b" "lite3cpp::decode_bool_noexcept")
+    (params (buf (slice u8)) (val_ofs i64))
+    (ret (result bool i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (or (lt (var val_ofs) (i64 0)) (gte (var val_ofs) (var buf_len)))
+        (then
+          (ret (err bool i32 (i32 -3)))))
+      (let tag u32 (cast u32 (slice_index (var buf) (var val_ofs))))
+      (if (neq (var tag) (u32 1))
+        (then
+          (ret (err bool i32 (i32 -2)))))
+      (if (gt (i64 2) (sub (var buf_len) (var val_ofs)))
+        (then
+          (ret (err bool i32 (i32 -3)))))
+      (let raw u32 (cast u32 (slice_index (var buf) (add (var val_ofs) (i64 1)))))
+      (ret (ok bool i32 (neq (var raw) (u32 0))))))
+
+  (fn "fn:morphe_read_i64"
+    (name "morphe_read_i64")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:1780" "sha256:8432c0d2fee0af8c6b1ac26e8c4ff47de3b8a6074eb10999b541e94f66c4979c" "lite3cpp::decode_i64_noexcept")
+    (params (buf (slice u8)) (val_ofs i64))
+    (ret (result i64 i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (or (lt (var val_ofs) (i64 0)) (gte (var val_ofs) (var buf_len)))
+        (then
+          (ret (err i64 i32 (i32 -3)))))
+      (let tag u32 (cast u32 (slice_index (var buf) (var val_ofs))))
+      (if (neq (var tag) (u32 2))
+        (then
+          (ret (err i64 i32 (i32 -2)))))
+      (if (gt (i64 9) (sub (var buf_len) (var val_ofs)))
+        (then
+          (ret (err i64 i32 (i32 -3)))))
+      (ret (ok i64 i32 (call "nl::fn:read_i64_le" (var buf) (add (var val_ofs) (i64 1)))))))
+
+  (fn "fn:morphe_read_f64_bits"
+    (name "morphe_read_f64_bits")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:1794" "sha256:0ed6d2de2db48556bf2d9dc7d0f588b686c69751b0356928761889d996123fb2" "lite3cpp::decode_f64_noexcept")
+    (params (buf (slice u8)) (val_ofs i64))
+    (ret (result u64 i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (or (lt (var val_ofs) (i64 0)) (gte (var val_ofs) (var buf_len)))
+        (then
+          (ret (err u64 i32 (i32 -3)))))
+      (let tag u32 (cast u32 (slice_index (var buf) (var val_ofs))))
+      (if (neq (var tag) (u32 3))
+        (then
+          (ret (err u64 i32 (i32 -2)))))
+      (if (gt (i64 9) (sub (var buf_len) (var val_ofs)))
+        (then
+          (ret (err u64 i32 (i32 -3)))))
+      (ret (ok u64 i32 (call "nl::fn:read_u64_le" (var buf) (add (var val_ofs) (i64 1)))))))
+
+  (fn "fn:morphe_read_f64"
+    (name "morphe_read_f64")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:1794" "sha256:0ed6d2de2db48556bf2d9dc7d0f588b686c69751b0356928761889d996123fb2" "lite3cpp::decode_f64_noexcept")
+    (params (buf (slice u8)) (val_ofs i64))
+    (ret (result f64 i32))
+    (effects read_mem)
+    (body
+      (match (call "fn:morphe_read_f64_bits" (var buf) (var val_ofs))
+        (arm "Ok" bits
+          (ret (ok f64 i32 (bitcast f64 (var bits)))))
+        (arm "Err" e
+          (ret (err f64 i32 (var e)))))))
+
+  (fn "fn:morphe_read_str_span"
+    (name "morphe_read_str_span")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:1808" "sha256:5e48fd28111dbdef63bc4736d8ea51778ff8b667cd5e2d8b4692d98b69140637" "lite3cpp::decode_str_noexcept")
+    (params (buf (slice u8)) (val_ofs i64))
+    (ret (result (struct "MorpheByteSpan") i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (or (lt (var val_ofs) (i64 0)) (gte (var val_ofs) (var buf_len)))
+        (then
+          (ret (err (struct "MorpheByteSpan") i32 (i32 -3)))))
+      (let tag u32 (cast u32 (slice_index (var buf) (var val_ofs))))
+      (if (neq (var tag) (u32 5))
+        (then
+          (ret (err (struct "MorpheByteSpan") i32 (i32 -2)))))
+      (if (gt (i64 5) (sub (var buf_len) (var val_ofs)))
+        (then
+          (ret (err (struct "MorpheByteSpan") i32 (i32 -3)))))
+      (let sz i64 (cast i64 (call "nl::fn:read_u32_le" (var buf) (add (var val_ofs) (i64 1)))))
+      (let data_ofs i64 (add (var val_ofs) (i64 5)))
+      (if (or (lt (var sz) (i64 0)) (gt (var sz) (sub (var buf_len) (var data_ofs))))
+        (then
+          (ret (err (struct "MorpheByteSpan") i32 (i32 -3)))))
+      (ret (ok (struct "MorpheByteSpan") i32
+               (struct_init "MorpheByteSpan" (var data_ofs) (var sz))))))
+
+  (fn "fn:morphe_read_bytes_span"
+    (name "morphe_read_bytes_span")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:1826" "sha256:de6e068741fb50399a5f741ad2ae5532f43b8d26e835f5b4417b86f04e40f128" "lite3cpp::decode_bytes_noexcept")
+    (params (buf (slice u8)) (val_ofs i64))
+    (ret (result (struct "MorpheByteSpan") i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (or (lt (var val_ofs) (i64 0)) (gte (var val_ofs) (var buf_len)))
+        (then
+          (ret (err (struct "MorpheByteSpan") i32 (i32 -3)))))
+      (let tag u32 (cast u32 (slice_index (var buf) (var val_ofs))))
+      (if (neq (var tag) (u32 4))
+        (then
+          (ret (err (struct "MorpheByteSpan") i32 (i32 -2)))))
+      (if (gt (i64 5) (sub (var buf_len) (var val_ofs)))
+        (then
+          (ret (err (struct "MorpheByteSpan") i32 (i32 -3)))))
+      (let sz i64 (cast i64 (call "nl::fn:read_u32_le" (var buf) (add (var val_ofs) (i64 1)))))
+      (let data_ofs i64 (add (var val_ofs) (i64 5)))
+      (if (or (lt (var sz) (i64 0)) (gt (var sz) (sub (var buf_len) (var data_ofs))))
+        (then
+          (ret (err (struct "MorpheByteSpan") i32 (i32 -3)))))
+      (ret (ok (struct "MorpheByteSpan") i32
+               (struct_init "MorpheByteSpan" (var data_ofs) (var sz))))))
+
+  (fn "fn:morphe_arr_size"
+    (name "morphe_arr_size")
+    (export_c true)
+    (vis public)
+    (origin "src/buffer.cpp:2408" "sha256:9e5224e298dd2d3425b05dc3b7d07e7811b9e36cc8b4ebf6d943ff616e77b07f" "lite3cpp::BufferView::arr_size")
+    (params (buf (slice u8)) (root_ofs i64))
+    (ret (result u32 i32))
+    (effects read_mem)
+    (body
+      (let buf_len i64 (slice_len (var buf)))
+      (if (lt (var buf_len) (i64 96))
+        (then
+          (ret (err u32 i32 (i32 -1)))))
+      (let max_node_ofs i64 (sub (var buf_len) (i64 96)))
+      (if (or (lt (var root_ofs) (i64 0)) (gt (var root_ofs) (var max_node_ofs)))
+        (then
+          (ret (err u32 i32 (i32 -1)))))
+      (let nt u32 (cast u32 (call "nl::fn:node_type" (var buf) (var root_ofs))))
+      (if (neq (var nt) (u32 7))
+        (then
+          (ret (err u32 i32 (i32 -2)))))
+      (ret (ok u32 i32 (call "nl::fn:node_size" (var buf) (var root_ofs))))))
+
+  (test "test:valid_type_null" (target "fn:is_valid_value_type") (args (u32 0)) (expect (bool true)))
+  (test "test:valid_type_invalid" (target "fn:is_valid_value_type") (args (u32 8)) (expect (bool false))))

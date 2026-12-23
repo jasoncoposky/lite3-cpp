@@ -5,7 +5,7 @@
 #include "observability.hpp"
 #include "utils/hash.hpp"
 #ifdef LITE3CPP_USE_TELOS
-#include "lite3_telos_shim.hpp"
+#include "morphe_telos_shim.hpp"
 #endif
 #include <algorithm>
 #include <chrono>
@@ -294,9 +294,11 @@ static inline size_t align_pad_pow2(size_t ofs, size_t alignment) noexcept {
 
 static inline constexpr uint32_t
 pack_set_flags(Type type, bool is_append = false,
-               size_t payload_alignment = 1) noexcept {
+               size_t payload_alignment = 1,
+               bool skip_bump_gen = false) noexcept {
   return static_cast<uint32_t>(static_cast<uint8_t>(type)) |
          (is_append ? (1u << 8) : 0u) |
+         (skip_bump_gen ? (1u << 9) : 0u) |
          (static_cast<uint32_t>(payload_alignment) << 16);
 }
 
@@ -871,7 +873,7 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
     }
   }
 
-  bool bump_gen = true;
+  bool bump_gen = (type_flags & (1u << 9)) == 0;
   size_t cur_node_ofs = ofs;
   int64_t cur_parent_ofs = -1;
   int64_t cur_i_in_parent = 0;
@@ -1084,13 +1086,50 @@ void Buffer::set_null(size_t ofs, const HashedKey& key) {
   set_impl(ofs, key, 0, nullptr, pack_set_flags(Type::Null));
 }
 void Buffer::set_i64(size_t ofs, const HashedKey& key, int64_t value) {
-  set_impl(ofs, key, sizeof(value), &value, pack_set_flags(Type::Int64));
+  bool skip_bump_gen = false;
+#ifdef LITE3CPP_USE_TELOS
+  if (m_ext_data == nullptr &&
+      (key.key.empty() || !ptr_in_vector(m_data, key.key.data(), key.key.size()))) [[likely]] {
+    ScopedMetric sm("set");
+    const int64_t next_used = telos_shim::set_i64_fast(
+        m_data.data(), m_data.size(), m_used_size, ofs, key.key, key.hash, value);
+    if (next_used > 0) [[likely]] {
+      m_used_size = static_cast<size_t>(next_used);
+      return;
+    }
+    if (next_used < 0) [[unlikely]] {
+      m_used_size = static_cast<size_t>(-next_used);
+      skip_bump_gen = true;
+    }
+  }
+#endif
+  set_impl(ofs, key, sizeof(value), &value,
+           pack_set_flags(Type::Int64, false, 1, skip_bump_gen));
 }
 void Buffer::set_f64(size_t ofs, const HashedKey& key, double value) {
   set_impl(ofs, key, sizeof(value), &value, pack_set_flags(Type::Float64));
 }
 void Buffer::set_str(size_t ofs, const HashedKey& key, std::string_view value) {
-  set_impl(ofs, key, value.size(), value.data(), pack_set_flags(Type::String));
+  bool skip_bump_gen = false;
+#ifdef LITE3CPP_USE_TELOS
+  if (m_ext_data == nullptr &&
+      (key.key.empty() || !ptr_in_vector(m_data, key.key.data(), key.key.size())) &&
+      (value.empty() || !ptr_in_vector(m_data, value.data(), value.size()))) [[likely]] {
+    ScopedMetric sm("set");
+    const int64_t next_used = telos_shim::set_str_fast(
+        m_data.data(), m_data.size(), m_used_size, ofs, key.key, key.hash, value);
+    if (next_used > 0) [[likely]] {
+      m_used_size = static_cast<size_t>(next_used);
+      return;
+    }
+    if (next_used < 0) [[unlikely]] {
+      m_used_size = static_cast<size_t>(-next_used);
+      skip_bump_gen = true;
+    }
+  }
+#endif
+  set_impl(ofs, key, value.size(), value.data(),
+           pack_set_flags(Type::String, false, 1, skip_bump_gen));
 }
 void Buffer::set_bool(size_t ofs, const HashedKey& key, bool value) {
   set_impl(ofs, key, sizeof(value), &value, pack_set_flags(Type::Bool));
@@ -1139,6 +1178,23 @@ decode_bytes_noexcept(const uint8_t *base, size_t bound, const std::byte *p,
 
 // Throwing Getters
 int64_t Buffer::get_i64(size_t ofs, const HashedKey& key) const {
+#ifdef LITE3CPP_USE_TELOS
+  ScopedMetric sm("get");
+  const auto res = telos_shim::get_i64_fused(data(), bound_size(), ofs, key.key, key.hash);
+  if (res.err == 0) [[likely]] {
+    return res.value;
+  }
+  if (res.err == -1) {
+    return 0;
+  }
+  if (res.err == -3) {
+    throw exception("Type mismatch");
+  }
+  if (res.err == -4) {
+    throw exception("Corrupt B-tree: max height exceeded");
+  }
+  throw exception("Corrupt value");
+#else
   Type t = Type::Invalid;
   auto *p = get_impl(ofs, key.key, key.hash, t);
   if (!p)
@@ -1149,6 +1205,7 @@ int64_t Buffer::get_i64(size_t ofs, const HashedKey& key) const {
   if (!v)
     throw exception("Corrupt value");
   return *v;
+#endif
 }
 double Buffer::get_f64(size_t ofs, const HashedKey& key) const {
   Type t = Type::Invalid;
@@ -1171,6 +1228,20 @@ bool Buffer::get_bool(size_t ofs, const HashedKey& key) const {
   return *v;
 }
 std::string_view Buffer::get_str(size_t ofs, const HashedKey& key) const {
+#ifdef LITE3CPP_USE_TELOS
+  ScopedMetric sm("get");
+  const auto res = telos_shim::get_str_fused(data(), bound_size(), ofs, key.key, key.hash);
+  if (res.err == 0) [[likely]] {
+    return res.value;
+  }
+  if (res.err == -1) {
+    return "";
+  }
+  if (res.err == -4) {
+    throw exception("Corrupt B-tree: max height exceeded");
+  }
+  throw exception("Corrupt string length");
+#else
   Type t = Type::Invalid;
   auto *p = get_impl(ofs, key.key, key.hash, t);
   if (!p || t != Type::String)
@@ -1179,6 +1250,7 @@ std::string_view Buffer::get_str(size_t ofs, const HashedKey& key) const {
   if (!v)
     throw exception("Corrupt string length");
   return *v;
+#endif
 }
 
 size_t Buffer::set_obj(size_t ofs, const HashedKey& key) {

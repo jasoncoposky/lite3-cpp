@@ -3,7 +3,7 @@
 #include "buffer_view.hpp"
 #include "exception.hpp"
 #include "lite3_legacy_oracle.hpp"
-#include "lite3_telos_shim.hpp"
+#include "morphe_telos_shim.hpp"
 #include "observability.hpp"
 #include <chrono>
 #include <cstring>
@@ -116,7 +116,7 @@ bool Iterator::equals_non_end(const Iterator &other) const {
 
 void Iterator::find_first() {
 #ifdef LITE3CPP_USE_TELOS
-  // Initial leftmost descent is performed inside lite3_telos_iter_init.
+  // Initial leftmost descent is performed inside morphe_iter_init.
   return;
 #else
   if (!m_buffer) [[unlikely]]
@@ -333,7 +333,7 @@ ViewIterator &ViewIterator::operator++() noexcept {
 
 void ViewIterator::find_first() noexcept {
 #ifdef LITE3CPP_USE_TELOS
-  // Initial leftmost descent is performed inside lite3_telos_iter_init.
+  // Initial leftmost descent is performed inside morphe_iter_init.
   return;
 #else
   if (m_base == nullptr) [[unlikely]]

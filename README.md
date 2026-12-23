@@ -18,7 +18,7 @@ cmake --preset default && cmake --build --preset default && ctest --preset defau
 ```
 
 ## Features
-*   **Z3-Verified Telos Core (`telos/`, Waves 1–4)**: `main` runs on **8 formally verified Telos modules** (`lite3_hash`, `lite3_hex`, `lite3_key_tag`, `lite3_node_layout`, `lite3_btree_read`, `lite3_node_write`, `lite3_btree_write`, `lite3_iter`) with **1,801 Z3 verification conditions (VCs)** and **33/33 path-complete tests**, backed by an automatic C++ fallback (`LITE3CPP_USE_TELOS=OFF`, legacy C++ archived on branch `cpp`).
+*   **Z3-Verified Telos Core (`telos/`, Waves 1–4)**: `main` runs on **8 formally verified Telos modules** (`morphe_hash`, `morphe_hex`, `morphe_key_tag`, `morphe_node_layout`, `morphe_btree_read`, `morphe_node_write`, `morphe_btree_write`, `morphe_iter`) with **1,801 Z3 verification conditions (VCs)** and **33/33 path-complete tests**, backed by an automatic C++ fallback (`LITE3CPP_USE_TELOS=OFF`, legacy C++ archived on branch `cpp`).
 *   **Zero-Breakage Morphe C++20 & CMake API**: Include `<morphe/morphe.hpp>` (`namespace morphe`, `morphe::Buffer`, `morphe::BufferView`, `morphe::Document`, `morphe::json`, `morphe::utils`, `morphe::literals`) and link `morphe::morphe` or `morphe` in CMake—while preserving 100% backward compatibility with `lite3-cpp` and `lite3cpp::*`.
 *   **Modern C++ API**: Intuitive `Document`, `Value`, `Object`, `Array` proxies (`doc["key"] = 42`), plus compile-time key hashing (`"key"_hk`).
 *   **Zero-Copy**: Operates directly on mutation-friendly B-Tree buffers, with a 16-byte trivially-copyable/destructible `BufferView` (including `noexcept` `ViewIterator`) for zero-overhead read-only hot paths.

@@ -1,9 +1,9 @@
-#ifndef LITE3CPP_TELOS_SHIM_HPP
-#define LITE3CPP_TELOS_SHIM_HPP
+#ifndef MORPHE_TELOS_SHIM_HPP
+#define MORPHE_TELOS_SHIM_HPP
 
 #ifdef LITE3CPP_USE_TELOS
 
-#include "lite3_telos.h"
+#include "morphe_telos.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -64,12 +64,12 @@ inline telos_mut_slice_u8 make_mut_slice(std::byte* ptr, size_t len) noexcept {
 
 inline uint32_t djb2_hash(std::string_view key) noexcept {
     if (key.empty()) {
-        return ::lite3_telos_djb2_hash(telos_slice_u8{nullptr, 0});
+        return ::morphe_djb2_hash(telos_slice_u8{nullptr, 0});
     }
     if (key.data() == nullptr || key.size() > kMaxSliceLen) [[unlikely]] {
         return 5381u;
     }
-    return ::lite3_telos_djb2_hash(make_slice(key));
+    return ::morphe_djb2_hash(make_slice(key));
 }
 
 inline telos_result_i64_i32 hex_encode(std::span<const std::byte> src,
@@ -80,7 +80,7 @@ inline telos_result_i64_i32 hex_encode(std::span<const std::byte> src,
         (dst == nullptr && dst_len > 0)) [[unlikely]] {
         return make_err_result<telos_result_i64_i32>(-3);
     }
-    return ::lite3_telos_hex_encode(make_slice(src), make_mut_slice(dst, dst_len));
+    return ::morphe_hex_encode(make_slice(src), make_mut_slice(dst, dst_len));
 }
 
 inline telos_result_i64_i32 hex_decode(std::string_view src,
@@ -91,12 +91,12 @@ inline telos_result_i64_i32 hex_decode(std::string_view src,
         (dst == nullptr && dst_len > 0)) [[unlikely]] {
         return make_err_result<telos_result_i64_i32>(-3);
     }
-    return ::lite3_telos_hex_decode(make_slice(src), make_mut_slice(dst, dst_len));
+    return ::morphe_hex_decode(make_slice(src), make_mut_slice(dst, dst_len));
 }
 
 inline size_t key_tag_byte_count(size_t klen_with_null) noexcept {
     return static_cast<size_t>(
-        ::lite3_telos_key_tag_byte_count(static_cast<uint64_t>(klen_with_null)));
+        ::morphe_key_tag_byte_count(static_cast<uint64_t>(klen_with_null)));
 }
 
 inline telos_result_u64_i32 encode_key_tag(uint8_t* dst,
@@ -105,7 +105,7 @@ inline telos_result_u64_i32 encode_key_tag(uint8_t* dst,
     if (dst_cap > kMaxSliceLen || (dst == nullptr && dst_cap > 0)) [[unlikely]] {
         return make_err_result<telos_result_u64_i32>(-3);
     }
-    return ::lite3_telos_encode_key_tag(
+    return ::morphe_encode_key_tag(
         make_mut_slice(dst, dst_cap), static_cast<uint64_t>(key_len));
 }
 
@@ -118,7 +118,7 @@ inline bool decode_key_tag(const uint8_t* base,
         return false;
     }
     const auto res =
-        ::lite3_telos_decode_key_tag(make_slice(base, bound), static_cast<int64_t>(vo));
+        ::morphe_decode_key_tag(make_slice(base, bound), static_cast<int64_t>(vo));
     if (res.tag != 0) [[unlikely]] {
         return false;
     }
@@ -148,7 +148,7 @@ inline LookupHit find_key(const uint8_t* base,
         (key.data() == nullptr && !key.empty())) [[unlikely]] {
         return LookupHit{0, 8, -1, false};
     }
-    const auto res = ::lite3_telos_find_key(
+    const auto res = ::morphe_find_key(
         make_slice(base, bound),
         static_cast<int64_t>(root_ofs),
         make_slice(key),
@@ -173,7 +173,7 @@ inline LookupHit find_key_by_name(const uint8_t* base,
         (key.data() == nullptr && !key.empty())) [[unlikely]] {
         return LookupHit{0, 8, -1, false};
     }
-    const auto res = ::lite3_telos_find_key_by_name(
+    const auto res = ::morphe_find_key_by_name(
         make_slice(base, bound),
         static_cast<int64_t>(root_ofs),
         make_slice(key));
@@ -196,7 +196,7 @@ inline LookupHit find_arr(const uint8_t* base,
         root_ofs > kMaxSliceLen) [[unlikely]] {
         return LookupHit{0, 8, -1, false};
     }
-    const auto res = ::lite3_telos_find_arr(
+    const auto res = ::morphe_find_arr(
         make_slice(base, bound),
         static_cast<int64_t>(root_ofs),
         index);
@@ -218,7 +218,7 @@ inline std::optional<bool> read_bool(const uint8_t* base,
         val_ofs > kMaxSliceLen) [[unlikely]] {
         return std::nullopt;
     }
-    const auto res = ::lite3_telos_read_bool(
+    const auto res = ::morphe_read_bool(
         make_slice(base, bound), static_cast<int64_t>(val_ofs));
     if (res.tag != 0) {
         return std::nullopt;
@@ -233,12 +233,111 @@ inline std::optional<int64_t> read_i64(const uint8_t* base,
         val_ofs > kMaxSliceLen) [[unlikely]] {
         return std::nullopt;
     }
-    const auto res = ::lite3_telos_read_i64(
+    const auto res = ::morphe_read_i64(
         make_slice(base, bound), static_cast<int64_t>(val_ofs));
     if (res.tag != 0) {
         return std::nullopt;
     }
     return res.payload.ok;
+}
+
+struct FusedI64Get {
+    int64_t value = 0;
+    int32_t err = 0; // 0 = ok, -1 = not found, -2 = corrupt, -3 = type mismatch, -4 = max height
+};
+
+inline FusedI64Get get_i64_fused(const uint8_t* base,
+                                 size_t bound,
+                                 size_t root_ofs,
+                                 std::string_view key,
+                                 uint32_t key_hash) noexcept {
+    if ((base == nullptr && bound > 0) || bound > kMaxSliceLen ||
+        root_ofs > kMaxSliceLen || key.size() > kMaxSliceLen ||
+        (key.data() == nullptr && !key.empty())) [[unlikely]] {
+        return FusedI64Get{0, -1};
+    }
+    const auto res = ::morphe_get_i64(
+        make_slice(base, bound),
+        static_cast<int64_t>(root_ofs),
+        make_slice(key),
+        key_hash);
+    if (res.tag != 0) {
+        return FusedI64Get{0, res.payload.err};
+    }
+    return FusedI64Get{res.payload.ok, 0};
+}
+
+struct FusedStrGet {
+    std::string_view value{};
+    int32_t err = 0; // 0 = ok, -1 = not found / type mismatch, -2 = corrupt, -4 = max height
+};
+
+inline FusedStrGet get_str_fused(const uint8_t* base,
+                                 size_t bound,
+                                 size_t root_ofs,
+                                 std::string_view key,
+                                 uint32_t key_hash) noexcept {
+    if (base == nullptr || bound > kMaxSliceLen || root_ofs > kMaxSliceLen ||
+        key.size() > kMaxSliceLen || (key.data() == nullptr && !key.empty())) [[unlikely]] {
+        return FusedStrGet{{}, -1};
+    }
+    const auto res = ::morphe_get_str(
+        make_slice(base, bound),
+        static_cast<int64_t>(root_ofs),
+        make_slice(key),
+        key_hash);
+    if (res.tag != 0) {
+        return FusedStrGet{{}, res.payload.err};
+    }
+    return FusedStrGet{
+        std::string_view(
+            reinterpret_cast<const char*>(base + static_cast<size_t>(res.payload.ok.ofs)),
+            static_cast<size_t>(res.payload.ok.len)),
+        0,
+    };
+}
+
+inline int64_t set_i64_fast(uint8_t* base,
+                            size_t cap,
+                            size_t used_size,
+                            size_t root_ofs,
+                            std::string_view key,
+                            uint32_t key_hash,
+                            int64_t value) noexcept {
+    if (base == nullptr || cap > kMaxSliceLen || used_size > kMaxSliceLen ||
+        root_ofs > kMaxSliceLen || key.size() > 62u ||
+        (key.data() == nullptr && !key.empty())) [[unlikely]] {
+        return 0;
+    }
+    return ::morphe_set_i64_fast(
+        make_mut_slice(base, cap),
+        static_cast<int64_t>(used_size),
+        static_cast<int64_t>(root_ofs),
+        make_slice(key),
+        key_hash,
+        value);
+}
+
+inline int64_t set_str_fast(uint8_t* base,
+                            size_t cap,
+                            size_t used_size,
+                            size_t root_ofs,
+                            std::string_view key,
+                            uint32_t key_hash,
+                            std::string_view val) noexcept {
+    if (base == nullptr || cap > kMaxSliceLen || used_size > kMaxSliceLen ||
+        root_ofs > kMaxSliceLen || key.size() > 62u || val.size() > kMaxSliceLen ||
+        (key.data() == nullptr && !key.empty()) ||
+        (val.data() == nullptr && !val.empty())) [[unlikely]] {
+        return 0;
+    }
+    return ::morphe_set_str_fast(
+        make_mut_slice(base, cap),
+        static_cast<int64_t>(used_size),
+        static_cast<int64_t>(root_ofs),
+        make_slice(key),
+        key_hash,
+        make_slice(val));
 }
 
 inline std::optional<uint64_t> read_f64_bits(const uint8_t* base,
@@ -248,7 +347,7 @@ inline std::optional<uint64_t> read_f64_bits(const uint8_t* base,
         val_ofs > kMaxSliceLen) [[unlikely]] {
         return std::nullopt;
     }
-    const auto res = ::lite3_telos_read_f64_bits(
+    const auto res = ::morphe_read_f64_bits(
         make_slice(base, bound), static_cast<int64_t>(val_ofs));
     if (res.tag != 0) {
         return std::nullopt;
@@ -263,7 +362,7 @@ inline std::optional<double> read_f64(const uint8_t* base,
         val_ofs > kMaxSliceLen) [[unlikely]] {
         return std::nullopt;
     }
-    const auto res = ::lite3_telos_read_f64(
+    const auto res = ::morphe_read_f64(
         make_slice(base, bound), static_cast<int64_t>(val_ofs));
     if (res.tag != 0) {
         return std::nullopt;
@@ -277,7 +376,7 @@ inline std::optional<std::string_view> read_str(const uint8_t* base,
     if (base == nullptr || bound > kMaxSliceLen || val_ofs > kMaxSliceLen) [[unlikely]] {
         return std::nullopt;
     }
-    const auto res = ::lite3_telos_read_str_span(
+    const auto res = ::morphe_read_str_span(
         make_slice(base, bound), static_cast<int64_t>(val_ofs));
     if (res.tag != 0) {
         return std::nullopt;
@@ -293,7 +392,7 @@ inline std::optional<std::span<const std::byte>> read_bytes(const uint8_t* base,
     if (base == nullptr || bound > kMaxSliceLen || val_ofs > kMaxSliceLen) [[unlikely]] {
         return std::nullopt;
     }
-    const auto res = ::lite3_telos_read_bytes_span(
+    const auto res = ::morphe_read_bytes_span(
         make_slice(base, bound), static_cast<int64_t>(val_ofs));
     if (res.tag != 0) {
         return std::nullopt;
@@ -310,7 +409,7 @@ inline std::optional<uint32_t> arr_size(const uint8_t* base,
         root_ofs > kMaxSliceLen) [[unlikely]] {
         return std::nullopt;
     }
-    const auto res = ::lite3_telos_arr_size(
+    const auto res = ::morphe_arr_size(
         make_slice(base, bound), static_cast<int64_t>(root_ofs));
     if (res.tag != 0) {
         return std::nullopt;
@@ -346,7 +445,7 @@ inline std::optional<size_t> init_structure(uint8_t* base,
     if ((base == nullptr && cap > 0) || cap > kMaxSliceLen) [[unlikely]] {
         return std::nullopt;
     }
-    const auto res = ::lite3_telos_init_structure(
+    const auto res = ::morphe_init_structure(
         make_mut_slice(base, cap), node_type);
     if (res.tag != 0) {
         return std::nullopt;
@@ -383,7 +482,7 @@ inline WriteResult set_entry(uint8_t* base,
         (!is_append && !key.empty()) ? make_slice(key) : telos_slice_u8{nullptr, 0};
     const telos_slice_u8 val_slice =
         (has_payload && val_len > 0) ? make_slice(val_ptr, val_len) : telos_slice_u8{nullptr, 0};
-    const auto res = ::lite3_telos_set_entry(
+    const auto res = ::morphe_set_entry(
         make_mut_slice(base, cap),
         static_cast<int64_t>(used_size),
         static_cast<int64_t>(root_ofs),
@@ -432,7 +531,7 @@ inline WriteResult arr_append_entry(uint8_t* base,
     }
     const telos_slice_u8 val_slice =
         (has_payload && val_len > 0) ? make_slice(val_ptr, val_len) : telos_slice_u8{nullptr, 0};
-    const auto res = ::lite3_telos_arr_append_entry(
+    const auto res = ::morphe_arr_append_entry(
         make_mut_slice(base, cap),
         static_cast<int64_t>(used_size),
         static_cast<int64_t>(root_ofs),
@@ -469,7 +568,7 @@ inline EraseResult erase_key(uint8_t* base,
     }
     const telos_slice_u8 key_slice =
         !key.empty() ? make_slice(key) : telos_slice_u8{nullptr, 0};
-    const auto res = ::lite3_telos_erase_key(
+    const auto res = ::morphe_erase_key(
         make_mut_slice(base, cap),
         static_cast<int64_t>(used_size),
         static_cast<int64_t>(root_ofs),
@@ -549,7 +648,7 @@ inline IterStep iter_init(const uint8_t* base,
         stack_len < kIterStackBytes || stack_len > kMaxSliceLen) [[unlikely]] {
         return IterStep{0, -1, false, 0, 0, 0, 0, 8, -1, false};
     }
-    const auto res = ::lite3_telos_iter_init(
+    const auto res = ::morphe_iter_init(
         make_slice(base, bound),
         static_cast<int64_t>(node_ofs),
         make_mut_slice(stack_buf, stack_len));
@@ -582,7 +681,7 @@ inline IterStep iter_next(const uint8_t* base,
         stack_len > kMaxSliceLen) [[unlikely]] {
         return IterStep{0, -1, is_array, 0, 0, 0, 0, 8, -1, false};
     }
-    const auto res = ::lite3_telos_iter_next(
+    const auto res = ::morphe_iter_next(
         make_slice(base, bound),
         is_array,
         cur_depth,
@@ -609,4 +708,4 @@ inline IterStep iter_next(const uint8_t* base,
 
 #endif // LITE3CPP_USE_TELOS
 
-#endif // LITE3CPP_TELOS_SHIM_HPP
+#endif // MORPHE_TELOS_SHIM_HPP

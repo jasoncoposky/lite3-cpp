@@ -5,7 +5,7 @@
 #include "utils/hash.hpp"
 #include "utils/hex.hpp"
 #ifdef LITE3CPP_USE_TELOS
-#include "lite3_telos_shim.hpp"
+#include "morphe_telos_shim.hpp"
 #endif
 
 #include <array>

@@ -1,9 +1,9 @@
-(module "lite3_btree_write"
+(module "morphe_btree_write"
   (ir_version 5)
 
-  (import "lite3_key_tag" (as "kt"))
-  (import "lite3_node_layout" (as "nl"))
-  (import "lite3_node_write" (as "nw"))
+  (import "morphe_key_tag" (as "kt"))
+  (import "morphe_node_layout" (as "nl"))
+  (import "morphe_node_write" (as "nw"))
 
   ; Wave 3 write result:
   ;   status == 0 : success (new_used_size = updated used size, val_ofs = offset of Type tag)
@@ -11,7 +11,7 @@
   ;                 needed_bytes = additional bytes needed above new_used_size)
   ;   status == 2 : full-node split completed (new_used_size = updated used size,
   ;                 val_ofs = next_node_ofs, resume_parent_ofs / resume_i_in_parent / resume_depth)
-  (struct "Lite3TelosWriteRes"
+  (struct "MorpheWriteRes"
     (vis public)
     (field status i32)
     (field new_used_size i64)
@@ -45,8 +45,8 @@
       (ret (add (i64 1) (var val_len)))))
 
   ; Initialize a root Object or Array node at offset 0 matching Buffer::init_structure
-  (fn "fn:lite3_telos_init_structure"
-    (name "lite3_telos_init_structure")
+  (fn "fn:morphe_init_structure"
+    (name "morphe_init_structure")
     (export_c true)
     (vis public)
     (origin "src/buffer.cpp:225" "sha256:6befe8a0bbcf08378835f2ddc9d7478055f49fc9a390775192223082e7e70645" "lite3cpp::Buffer::init_structure")
@@ -61,7 +61,7 @@
       (ret (ok i64 i32 (i64 96)))))
 
   ; Shared private terminal helper: writes value tag + payload (or nested 96B node init)
-  ; at vstart, then encodes the key tag at start via Wave 1 lite3_telos_encode_key_tag on subslice.
+  ; at vstart, then encodes the key tag at start via Wave 1 morphe_encode_key_tag on subslice.
   (fn "fn:write_val_and_key_tag"
     (name "write_val_and_key_tag")
     (export_c false)
@@ -78,7 +78,7 @@
       (val_len i64)
       (has_payload bool)
       (is_append bool))
-    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (ret (result (struct "MorpheWriteRes") i32))
     (effects read_mem write_mem)
     (requires
       (and (gte (var start) (i64 0))
@@ -97,14 +97,14 @@
       (let buf_len i64 (slice_len (var buf)))
       (if (gte (var vstart) (var buf_len))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -9)))))
       (let vt u32 (cast u32 (var val_type)))
       (slice_set buf (var vstart) (var val_type))
       (if (or (eq (var vt) (u32 4)) (eq (var vt) (u32 5)))
         (then
           (if (or (lt (var buf_len) (i64 5)) (gt (var vstart) (sub (var buf_len) (i64 5))))
             (then
-              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+              (ret (err (struct "MorpheWriteRes") i32 (i32 -9)))))
           (let sz_u32 u32 (cast u32 (var val_len)))
           (slice_set buf (add (var vstart) (i64 1)) (cast u8 (& (var sz_u32) (u32 255))))
           (slice_set buf (add (var vstart) (i64 2)) (cast u8 (& (>> (var sz_u32) (u32 8)) (u32 255))))
@@ -113,7 +113,7 @@
           (let p_ofs i64 (add (var vstart) (i64 5)))
           (if (or (lt (var buf_len) (var val_len)) (gt (var p_ofs) (sub (var buf_len) (var val_len))))
             (then
-              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+              (ret (err (struct "MorpheWriteRes") i32 (i32 -9)))))
           (if (and (gt (var val_len) (i64 0)) (var has_payload))
             (then
               (slice_copy (var buf) (var p_ofs) (var val_payload) (i64 0) (var val_len))))
@@ -122,7 +122,7 @@
               (let nul_ofs i64 (add (var p_ofs) (var val_len)))
               (if (gte (var nul_ofs) (var buf_len))
                 (then
-                  (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+                  (ret (err (struct "MorpheWriteRes") i32 (i32 -9)))))
               (slice_set buf (var nul_ofs) (cast u8 (u32 0))))))
         (else
           (if (and (or (eq (var vt) (u32 6)) (eq (var vt) (u32 7)))
@@ -130,7 +130,7 @@
             (then
               (if (or (lt (var buf_len) (i64 97)) (gt (var vstart) (sub (var buf_len) (i64 97))))
                 (then
-                  (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+                  (ret (err (struct "MorpheWriteRes") i32 (i32 -9)))))
               (let npos i64 (add (var vstart) (i64 1)))
               (let zi i64 (i64 0))
               (while (lt (var zi) (i64 96))
@@ -150,16 +150,16 @@
                   (let s_ofs i64 (add (var vstart) (i64 1)))
                   (if (or (lt (var buf_len) (var val_len)) (gt (var s_ofs) (sub (var buf_len) (var val_len))))
                     (then
-                      (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+                      (ret (err (struct "MorpheWriteRes") i32 (i32 -9)))))
                   (slice_copy (var buf) (var s_ofs) (var val_payload) (i64 0) (var val_len))))))))
       (if (not (var is_append))
         (then
           (let _kt_res (result u64 i32)
-            (call "kt::fn:lite3_telos_encode_key_tag"
+            (call "kt::fn:morphe_encode_key_tag"
                   (subslice (var buf) (var start) (var key_tag_size))
                   (cast u64 (var key_len))))))
-      (ret (ok (struct "Lite3TelosWriteRes") i32
-               (struct_init "Lite3TelosWriteRes" (i32 0) (var new_used) (var vstart) (i64 0) (i64 -1) (i64 0) (i32 0))))))
+      (ret (ok (struct "MorpheWriteRes") i32
+               (struct_init "MorpheWriteRes" (i32 0) (var new_used) (var vstart) (i64 0) (i64 -1) (i64 0) (i32 0))))))
 
   ; Private terminal helper: insert new entry at slot_i OR append-fallback overwrite (is_overwrite=true)
   (fn "fn:set_entry_insert_leaf"
@@ -182,7 +182,7 @@
       (has_payload bool)
       (is_append bool)
       (is_overwrite bool))
-    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (ret (result (struct "MorpheWriteRes") i32))
     (effects read_mem write_mem)
     (requires
       (and (gte (var cur_used) (i64 96))
@@ -215,7 +215,7 @@
 
       (if (gt (var cur_used) (i64 4294967295))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -9)))))
       (let pad i64 (i64 0))
       (if (and (eq (var vt) (u32 4)) (gt (var align_bytes) (i64 1)))
         (then
@@ -223,35 +223,35 @@
       (let start i64 (add (var cur_used) (var pad)))
       (if (gt (var start) (i64 4294967295))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -9)))))
       (let vstart i64 (add (var start) (var klen)))
       (let new_used i64 (add (var vstart) (var vlen)))
       (let req_bytes i64 (sub (var new_used) (var cur_used)))
       (if (gt (var start) (var buf_len))
         (then
-          (ret (ok (struct "Lite3TelosWriteRes") i32
-                   (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var req_bytes) (i64 -1) (i64 0) (i32 0))))))
+          (ret (ok (struct "MorpheWriteRes") i32
+                   (struct_init "MorpheWriteRes" (i32 1) (var cur_used) (i64 0) (var req_bytes) (i64 -1) (i64 0) (i32 0))))))
       (if (not (var is_append))
         (then
           (if (or (lt (var buf_len) (var key_tag_size))
                   (gt (var start) (sub (var buf_len) (var key_tag_size))))
             (then
-              (ret (ok (struct "Lite3TelosWriteRes") i32
-                       (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var req_bytes) (i64 -1) (i64 0) (i32 0))))))
+              (ret (ok (struct "MorpheWriteRes") i32
+                       (struct_init "MorpheWriteRes" (i32 1) (var cur_used) (i64 0) (var req_bytes) (i64 -1) (i64 0) (i32 0))))))
           (let k_chk i64 (add (var start) (var key_tag_size)))
           (if (or (lt (var buf_len) (var key_len))
                   (gt (var k_chk) (sub (var buf_len) (var key_len))))
             (then
-              (ret (ok (struct "Lite3TelosWriteRes") i32
-                       (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var req_bytes) (i64 -1) (i64 0) (i32 0))))))
+              (ret (ok (struct "MorpheWriteRes") i32
+                       (struct_init "MorpheWriteRes" (i32 1) (var cur_used) (i64 0) (var req_bytes) (i64 -1) (i64 0) (i32 0))))))
           (if (gte (add (var k_chk) (var key_len)) (var buf_len))
             (then
-              (ret (ok (struct "Lite3TelosWriteRes") i32
-                       (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var req_bytes) (i64 -1) (i64 0) (i32 0))))))))
+              (ret (ok (struct "MorpheWriteRes") i32
+                       (struct_init "MorpheWriteRes" (i32 1) (var cur_used) (i64 0) (var req_bytes) (i64 -1) (i64 0) (i32 0))))))))
       (if (gt (var new_used) (var buf_len))
         (then
-          (ret (ok (struct "Lite3TelosWriteRes") i32
-                   (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var req_bytes) (i64 -1) (i64 0) (i32 0))))))
+          (ret (ok (struct "MorpheWriteRes") i32
+                   (struct_init "MorpheWriteRes" (i32 1) (var cur_used) (i64 0) (var req_bytes) (i64 -1) (i64 0) (i32 0))))))
 
       ; Read node's size_kc BEFORE any slice_set (keeps Z3 QF_ABV select-before-store clean!)
       (let sk_ofs i64 (add (var node_ofs) (i64 32)))
@@ -328,7 +328,7 @@
       (align_bytes i64)
       (has_payload bool)
       (is_append bool))
-    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (ret (result (struct "MorpheWriteRes") i32))
     (effects read_mem write_mem)
     (requires
       (and (gte (var cur_used) (i64 96))
@@ -351,7 +351,7 @@
       (let vo i64 (var matched_val_ofs))
       (if (or (lt (var vo) (i64 0)) (gte (var vo) (var cur_used)))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -11)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -11)))))
       (let existing_type u32 (cast u32 (slice_index (var buf) (var vo))))
       (let vt u32 (cast u32 (var val_type)))
 
@@ -363,19 +363,19 @@
                         (and (var has_payload) (gte (sub (var cur_used) (var vo)) (i64 9)))))
             (then
               (slice_copy (var buf) (add (var vo) (i64 1)) (var val_payload) (i64 0) (i64 8))
-              (ret (ok (struct "Lite3TelosWriteRes") i32
-                       (struct_init "Lite3TelosWriteRes" (i32 0) (var cur_used) (var vo) (i64 0) (i64 -1) (i64 0) (i32 0))))))
+              (ret (ok (struct "MorpheWriteRes") i32
+                       (struct_init "MorpheWriteRes" (i32 0) (var cur_used) (var vo) (i64 0) (i64 -1) (i64 0) (i32 0))))))
           (if (and (eq (var vt) (u32 1))
                    (and (eq (var val_len) (i64 1))
                         (and (var has_payload) (gte (sub (var cur_used) (var vo)) (i64 2)))))
             (then
               (slice_set buf (add (var vo) (i64 1)) (slice_index (var val_payload) (i64 0)))
-              (ret (ok (struct "Lite3TelosWriteRes") i32
-                       (struct_init "Lite3TelosWriteRes" (i32 0) (var cur_used) (var vo) (i64 0) (i64 -1) (i64 0) (i32 0))))))
+              (ret (ok (struct "MorpheWriteRes") i32
+                       (struct_init "MorpheWriteRes" (i32 0) (var cur_used) (var vo) (i64 0) (i64 -1) (i64 0) (i32 0))))))
           (if (eq (var vt) (u32 0))
             (then
-              (ret (ok (struct "Lite3TelosWriteRes") i32
-                       (struct_init "Lite3TelosWriteRes" (i32 0) (var cur_used) (var vo) (i64 0) (i64 -1) (i64 0) (i32 0))))))))
+              (ret (ok (struct "MorpheWriteRes") i32
+                       (struct_init "MorpheWriteRes" (i32 0) (var cur_used) (var vo) (i64 0) (i64 -1) (i64 0) (i32 0))))))))
 
       ; Compute existing_total_len and validate bounds
       (let val_total_len i64 (call "fn:calc_val_total_len" (var vt) (var val_len)))
@@ -384,7 +384,7 @@
         (then
           (if (lt (sub (var cur_used) (var vo)) (i64 5))
             (then
-              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -12)))))
+              (ret (err (struct "MorpheWriteRes") i32 (i32 -12)))))
           (let eb0 u32 (cast u32 (slice_index (var buf) (add (var vo) (i64 1)))))
           (let eb1 u32 (cast u32 (slice_index (var buf) (add (var vo) (i64 2)))))
           (let eb2 u32 (cast u32 (slice_index (var buf) (add (var vo) (i64 3)))))
@@ -407,7 +407,7 @@
                (and (neq (var existing_type) (u32 7))
                     (gt (var existing_total_len) (sub (var cur_used) (var vo)))))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -7)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -7)))))
 
       ; General in-place overwrite (reuse verified write_val_and_key_tag with is_append=true!)
       (if (and (neq (var vt) (u32 6))
@@ -457,7 +457,7 @@
       (align_bytes i64)
       (has_payload bool)
       (is_append bool))
-    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (ret (result (struct "MorpheWriteRes") i32))
     (effects read_mem write_mem)
     (requires
       (and (gte (var cur_used) (i64 96))
@@ -486,12 +486,12 @@
                      (var val_len) (var align_bytes) (var has_payload) (var is_append)))))
       (if (or (lt (var med_kv_ofs) (i64 0)) (gte (var med_kv_ofs) (var cur_used)))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -10)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -10)))))
       (let m_first u8 (slice_index (var buf) (var med_kv_ofs)))
       (let m_tb i64 (add (cast i64 (& (cast u32 (var m_first)) (u32 3))) (i64 1)))
       (if (gt (var m_tb) (sub (var cur_used) (var med_kv_ofs)))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -10)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -10)))))
       (let m_raw u32 (cast u32 (var m_first)))
       (let mb i64 (i64 1))
       (while (lt (var mb) (var m_tb))
@@ -506,7 +506,7 @@
       (if (or (lt (var m_len64) (i64 1))
               (gt (var m_len64) (sub (var cur_used) (var m_ofs))))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -10)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -10)))))
       (let key_len i64 (slice_len (var key)))
       (let m_ex_len i64 (sub (var m_len64) (i64 1)))
       (let m_cmin i64 (var m_ex_len))
@@ -515,7 +515,7 @@
           (set m_cmin (var key_len))))
       (if (or (lt (var m_cmin) (i64 0)) (gt (var m_cmin) (sub (var cur_used) (var m_ofs))))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -10)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -10)))))
       (let m_end i64 (add (var m_ofs) (var m_cmin)))
       (let m_cur i64 (var m_ofs))
       (let mcmp i32 (i32 0))
@@ -564,11 +564,11 @@
                      (var val_len) (var align_bytes) (var has_payload) (var is_append)))))
       (if (lt (var mcmp) (i32 0))
         (then
-          (ret (ok (struct "Lite3TelosWriteRes") i32
-                   (struct_init "Lite3TelosWriteRes" (i32 2) (var cur_used) (var sibling_ofs) (i64 0)
+          (ret (ok (struct "MorpheWriteRes") i32
+                   (struct_init "MorpheWriteRes" (i32 2) (var cur_used) (var sibling_ofs) (i64 0)
                                 (var parent_ofs) (add (var i_in_parent) (i64 1)) (var depth))))))
-      (ret (ok (struct "Lite3TelosWriteRes") i32
-               (struct_init "Lite3TelosWriteRes" (i32 2) (var cur_used) (var left_ofs) (i64 0)
+      (ret (ok (struct "MorpheWriteRes") i32
+               (struct_init "MorpheWriteRes" (i32 2) (var cur_used) (var left_ofs) (i64 0)
                             (var parent_ofs) (var i_in_parent) (var depth))))))
 
   ; Private terminal helper: split full child (and promote median into parent), returning exact post-split resume state.
@@ -592,7 +592,7 @@
       (align_bytes i64)
       (has_payload bool)
       (is_append bool))
-    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (ret (result (struct "MorpheWriteRes") i32))
     (effects read_mem write_mem)
     (requires
       (and (gte (var cur_used) (i64 96))
@@ -624,7 +624,7 @@
               (or (gt (var i_in_parent) (var parent_kc))
                   (gte (var parent_kc) (i64 7))))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -6)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -6)))))
       (let pch_ofs i64 (add (add (var parent_ofs) (i64 64)) (mul (var i_in_parent) (i64 4))))
       (let pc0 u32 (cast u32 (slice_index (var buf) (var pch_ofs))))
       (let pc1 u32 (cast u32 (slice_index (var buf) (add (var pch_ofs) (i64 1)))))
@@ -632,7 +632,7 @@
       (let pc3 u32 (cast u32 (slice_index (var buf) (add (var pch_ofs) (i64 3)))))
       (if (neq (cast i64 (call "nw::fn:pack_u32_le" (var pc0) (var pc1) (var pc2) (var pc3))) (var node_ofs))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -6)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -6)))))
 
       ; Read node's child_ofs[0], size_kc, med_hash, med_kv_ofs BEFORE any slice_set/slice_copy!
       (let nc0_0 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 64)))))
@@ -723,13 +723,13 @@
 
       (if (gt (var key_hash) (var med_hash))
         (then
-          (ret (ok (struct "Lite3TelosWriteRes") i32
-                   (struct_init "Lite3TelosWriteRes" (i32 2) (var new_used) (var sibling_ofs) (i64 0)
+          (ret (ok (struct "MorpheWriteRes") i32
+                   (struct_init "MorpheWriteRes" (i32 2) (var new_used) (var sibling_ofs) (i64 0)
                                 (var parent_ofs) (add (var i_in_parent) (i64 1)) (var depth))))))
       (if (lt (var key_hash) (var med_hash))
         (then
-          (ret (ok (struct "Lite3TelosWriteRes") i32
-                   (struct_init "Lite3TelosWriteRes" (i32 2) (var new_used) (var node_ofs) (i64 0)
+          (ret (ok (struct "MorpheWriteRes") i32
+                   (struct_init "MorpheWriteRes" (i32 2) (var new_used) (var node_ofs) (i64 0)
                                 (var parent_ofs) (var i_in_parent) (var depth))))))
       (ret (call "fn:set_entry_split_med_collision"
                  (var buf) (var new_used) (var parent_ofs) (var i_in_parent)
@@ -759,7 +759,7 @@
       (align_bytes i64)
       (has_payload bool)
       (is_append bool))
-    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (ret (result (struct "MorpheWriteRes") i32))
     (effects read_mem write_mem)
     (requires
       (and (gte (var cur_used) (i64 96))
@@ -785,7 +785,7 @@
       (let buf_len i64 (slice_len (var buf)))
       (if (gt (var cur_used) (i64 4294966900))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -9)))))
       (let pad_align i64 (call "nw::fn:align_pad_pow2" (var cur_used) (i64 4)))
       (let space_needed i64 (i64 96))
       (if (eq (var parent_ofs) (i64 -1))
@@ -794,8 +794,8 @@
       (let split_req i64 (add (add (var space_needed) (var pad_align)) (i64 128)))
       (if (gt (var split_req) (sub (var buf_len) (var cur_used)))
         (then
-          (ret (ok (struct "Lite3TelosWriteRes") i32
-                   (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var split_req) (i64 -1) (i64 0) (i32 0))))))
+          (ret (ok (struct "MorpheWriteRes") i32
+                   (struct_init "MorpheWriteRes" (i32 1) (var cur_used) (i64 0) (var split_req) (i64 -1) (i64 0) (i32 0))))))
 
       (let rg0 u32 (cast u32 (slice_index (var buf) (var node_ofs))))
       (let rg1 u32 (cast u32 (slice_index (var buf) (add (var node_ofs) (i64 1)))))
@@ -874,7 +874,7 @@
       (align_bytes i64)
       (has_payload bool)
       (is_append bool))
-    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (ret (result (struct "MorpheWriteRes") i32))
     (effects read_mem write_mem)
     (requires
       (and (gte (var used_size) (i64 96))
@@ -914,10 +914,10 @@
         (body
           (if (gt (var node_ofs) (sub (var used_size) (i64 96)))
             (then
-              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -5)))))
+              (ret (err (struct "MorpheWriteRes") i32 (i32 -5)))))
           (if (gt (var depth) (i32 11))
             (then
-              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -4)))))
+              (ret (err (struct "MorpheWriteRes") i32 (i32 -4)))))
           (let sk_ofs i64 (add (var node_ofs) (i64 32)))
           (let nsk0 u32 (cast u32 (slice_index (var buf) (var sk_ofs))))
           (let nsk1 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 1)))))
@@ -985,12 +985,12 @@
                                  (var val_len) (var align_bytes) (var has_payload) (var is_append)))))
                   (if (or (lt (var vo_i) (i64 0)) (gte (var vo_i) (var used_size)))
                     (then
-                      (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -10)))))
+                      (ret (err (struct "MorpheWriteRes") i32 (i32 -10)))))
                   (let k_first u8 (slice_index (var buf) (var vo_i)))
                   (let k_tb i64 (add (cast i64 (& (cast u32 (var k_first)) (u32 3))) (i64 1)))
                   (if (gt (var k_tb) (sub (var used_size) (var vo_i)))
                     (then
-                      (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -10)))))
+                      (ret (err (struct "MorpheWriteRes") i32 (i32 -10)))))
                   (let k_raw u32 (cast u32 (var k_first)))
                   (let kb i64 (i64 1))
                   (while (lt (var kb) (var k_tb))
@@ -1006,7 +1006,7 @@
                   (if (or (lt (var k_len64) (i64 1))
                           (gt (var k_len64) (sub (var used_size) (var k_ofs))))
                     (then
-                      (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -10)))))
+                      (ret (err (struct "MorpheWriteRes") i32 (i32 -10)))))
                   (let ex_len i64 (sub (var k_len64) (i64 1)))
                   (let cmin i64 (var ex_len))
                   (if (lt (var key_len) (var cmin))
@@ -1092,11 +1092,11 @@
           (set node_ofs (cast i64 (var next_child)))
           (set depth (add (var depth) (i32 1)))))
 
-      (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -4)))))
+      (ret (err (struct "MorpheWriteRes") i32 (i32 -4)))))
 
   ; Verified B-tree object/append writer matching Buffer::set_impl bit-for-bit.
-  (fn "fn:lite3_telos_set_entry"
-    (name "lite3_telos_set_entry")
+  (fn "fn:morphe_set_entry"
+    (name "morphe_set_entry")
     (export_c true)
     (vis public)
     (origin "src/buffer.cpp:255" "sha256:539b68feaabf06651cafa36f2b821c21e6bada0536d677ef9f8afd91edf368bb" "lite3cpp::Buffer::set_impl")
@@ -1117,7 +1117,7 @@
       (start_parent_ofs i64)
       (start_i_in_parent i64)
       (start_depth i32))
-    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (ret (result (struct "MorpheWriteRes") i32))
     (effects read_mem write_mem)
     (body
       (let buf_len i64 (slice_len (var buf)))
@@ -1125,35 +1125,35 @@
               (or (gt (var align_bytes) (i64 16))
                   (neq (& (var align_bytes) (sub (var align_bytes) (i64 1))) (i64 0))))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -1)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -1)))))
       (if (or (lt (var used_size) (i64 96))
               (or (gt (var used_size) (var buf_len))
                   (or (lt (var root_ofs) (i64 0))
                       (gt (var root_ofs) (sub (var used_size) (i64 96))))))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -2)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -2)))))
       (if (or (lt (var start_node_ofs) (i64 0))
               (gt (var start_node_ofs) (sub (var used_size) (i64 96))))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -5)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -5)))))
       (if (and (neq (var start_parent_ofs) (i64 -1))
                (or (lt (var start_parent_ofs) (i64 0))
                    (gt (var start_parent_ofs) (sub (var used_size) (i64 96)))))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -6)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -6)))))
       (if (or (lt (var start_depth) (i32 0)) (gt (var start_depth) (i32 12)))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -4)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -4)))))
       (let key_len i64 (slice_len (var key)))
       (if (gt (var key_len) (i64 1073741822))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -3)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -3)))))
       (if (or (lt (var val_len) (i64 0)) (gt (var val_len) (i64 4294967295)))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -8)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -8)))))
       (if (and (var has_payload) (lt (slice_len (var val_payload)) (var val_len)))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -14)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -14)))))
 
       (if (var bump_gen)
         (then
@@ -1187,7 +1187,7 @@
       (let key_tag_size i64 (i64 0))
       (if (not (var is_append))
         (then
-          (set key_tag_size (cast i64 (call "kt::fn:lite3_telos_key_tag_byte_count" (cast u64 (add (var key_len) (i64 1))))))))
+          (set key_tag_size (cast i64 (call "kt::fn:morphe_key_tag_byte_count" (cast u64 (add (var key_len) (i64 1))))))))
 
       (ret (call "fn:set_entry_loop"
                  (var buf) (var used_size) (var start_node_ofs) (var start_parent_ofs)
@@ -1211,7 +1211,7 @@
       (val_payload (slice u8))
       (val_len i64)
       (has_payload bool))
-    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (ret (result (struct "MorpheWriteRes") i32))
     (effects read_mem write_mem)
     (requires
       (and (gte (var cur_used) (i64 96))
@@ -1231,13 +1231,13 @@
       (let vlen i64 (call "fn:calc_val_total_len" (var vt) (var val_len)))
       (if (gt (var cur_used) (i64 4294967295))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -9)))))
       (let start i64 (var cur_used))
       (let new_used i64 (add (var start) (var vlen)))
       (if (gt (var new_used) (var buf_len))
         (then
-          (ret (ok (struct "Lite3TelosWriteRes") i32
-                   (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var vlen) (i64 -1) (i64 0) (i32 0))))))
+          (ret (ok (struct "MorpheWriteRes") i32
+                   (struct_init "MorpheWriteRes" (i32 1) (var cur_used) (i64 0) (var vlen) (i64 -1) (i64 0) (i32 0))))))
 
       ; Read node.size_kc and root.size_kc BEFORE any slice_set!
       (let sk_ofs i64 (add (var node_ofs) (i64 32)))
@@ -1308,7 +1308,7 @@
       (val_payload (slice u8))
       (val_len i64)
       (has_payload bool))
-    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (ret (result (struct "MorpheWriteRes") i32))
     (effects read_mem write_mem)
     (requires
       (and (gte (var used_size) (i64 96))
@@ -1346,10 +1346,10 @@
         (body
           (if (gt (var node_ofs) (sub (var cur_used) (i64 96)))
             (then
-              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -5)))))
+              (ret (err (struct "MorpheWriteRes") i32 (i32 -5)))))
           (if (gt (var depth) (i32 11))
             (then
-              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -4)))))
+              (ret (err (struct "MorpheWriteRes") i32 (i32 -4)))))
 
           ; Read node header & child_ofs[0] BEFORE any slice_set
           (let ng0 u32 (cast u32 (slice_index (var buf) (var node_ofs))))
@@ -1388,7 +1388,7 @@
               (let parent_kc i64 (cast i64 (call "nl::fn:unpack_node_key_count" (var parent_sk))))
               (if (gte (var parent_kc) (i64 7))
                 (then
-                  (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -6)))))
+                  (ret (err (struct "MorpheWriteRes") i32 (i32 -6)))))
               (let pch_ofs i64 (add (add (var parent_ofs) (i64 64)) (mul (var parent_kc) (i64 4))))
               (let pc0 u32 (cast u32 (slice_index (var buf) (var pch_ofs))))
               (let pc1 u32 (cast u32 (slice_index (var buf) (add (var pch_ofs) (i64 1)))))
@@ -1396,17 +1396,17 @@
               (let pc3 u32 (cast u32 (slice_index (var buf) (add (var pch_ofs) (i64 3)))))
               (if (neq (cast i64 (call "nw::fn:pack_u32_le" (var pc0) (var pc1) (var pc2) (var pc3))) (var node_ofs))
                 (then
-                  (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -6)))))
+                  (ret (err (struct "MorpheWriteRes") i32 (i32 -6)))))
 
               (if (gt (var cur_used) (i64 4294966900))
                 (then
-                  (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+                  (ret (err (struct "MorpheWriteRes") i32 (i32 -9)))))
               (let pad_align i64 (call "nw::fn:align_pad_pow2" (var cur_used) (i64 4)))
               (let split_req i64 (add (add (i64 96) (var pad_align)) (i64 128)))
               (if (gt (var split_req) (sub (var buf_len) (var cur_used)))
                 (then
-                  (ret (ok (struct "Lite3TelosWriteRes") i32
-                           (struct_init "Lite3TelosWriteRes" (i32 1) (var cur_used) (i64 0) (var split_req) (i64 -1) (i64 0) (i32 0))))))
+                  (ret (ok (struct "MorpheWriteRes") i32
+                           (struct_init "MorpheWriteRes" (i32 1) (var cur_used) (i64 0) (var split_req) (i64 -1) (i64 0) (i32 0))))))
 
               ; Apply gen bump + padding + normal split
               (slice_set buf (var node_ofs) (cast u8 (& (var bumped_gt) (u32 255))))
@@ -1502,7 +1502,7 @@
               (set depth (add (var depth) (i32 1)))
               (set step (add (var step) (i32 1)))))))
 
-      (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -4)))))
+      (ret (err (struct "MorpheWriteRes") i32 (i32 -4)))))
 
   ; Private helper: handle root node (depth 0, optional root split), then tail-call arr_append_loop or leaf
   (fn "fn:arr_append_from_root"
@@ -1518,7 +1518,7 @@
       (val_payload (slice u8))
       (val_len i64)
       (has_payload bool))
-    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (ret (result (struct "MorpheWriteRes") i32))
     (effects read_mem write_mem)
     (requires
       (and (gte (var used_size) (i64 96))
@@ -1558,13 +1558,13 @@
         (then
           (if (gt (var used_size) (i64 4294966900))
             (then
-              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+              (ret (err (struct "MorpheWriteRes") i32 (i32 -9)))))
           (let pad_align i64 (call "nw::fn:align_pad_pow2" (var used_size) (i64 4)))
           (let split_req i64 (add (add (i64 192) (var pad_align)) (i64 128)))
           (if (gt (var split_req) (sub (var buf_len) (var used_size)))
             (then
-              (ret (ok (struct "Lite3TelosWriteRes") i32
-                       (struct_init "Lite3TelosWriteRes" (i32 1) (var used_size) (i64 0) (var split_req) (i64 -1) (i64 0) (i32 0))))))
+              (ret (ok (struct "MorpheWriteRes") i32
+                       (struct_init "MorpheWriteRes" (i32 1) (var used_size) (i64 0) (var split_req) (i64 -1) (i64 0) (i32 0))))))
 
           (slice_set buf (var root_ofs) (cast u8 (& (var bumped_gt) (u32 255))))
           (slice_set buf (add (var root_ofs) (i64 1)) (cast u8 (& (>> (var bumped_gt) (u32 8)) (u32 255))))
@@ -1634,8 +1634,8 @@
                  (i32 1) (var new_index) (var val_type) (var val_payload) (var val_len) (var has_payload)))))
 
   ; Verified rightmost-descent array append matching Buffer::arr_append_impl bit-for-bit.
-  (fn "fn:lite3_telos_arr_append_entry"
-    (name "lite3_telos_arr_append_entry")
+  (fn "fn:morphe_arr_append_entry"
+    (name "morphe_arr_append_entry")
     (export_c true)
     (vis public)
     (origin "src/buffer.cpp:1377" "sha256:efeff4a29543d8df8482e34b58707f6d183b6d2372b31bf6f4982d9e9853ea08" "lite3cpp::Buffer::arr_append_impl")
@@ -1647,7 +1647,7 @@
       (val_payload (slice u8))
       (val_len i64)
       (has_payload bool))
-    (ret (result (struct "Lite3TelosWriteRes") i32))
+    (ret (result (struct "MorpheWriteRes") i32))
     (effects read_mem write_mem)
     (body
       (let buf_len i64 (slice_len (var buf)))
@@ -1656,13 +1656,13 @@
                   (or (lt (var root_ofs) (i64 0))
                       (gt (var root_ofs) (sub (var used_size) (i64 96))))))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -2)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -2)))))
       (if (or (lt (var val_len) (i64 0)) (gt (var val_len) (i64 4294967295)))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -8)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -8)))))
       (if (and (var has_payload) (lt (slice_len (var val_payload)) (var val_len)))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -14)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -14)))))
 
       (let rt0 u32 (cast u32 (slice_index (var buf) (var root_ofs))))
       (let rt1 u32 (cast u32 (slice_index (var buf) (add (var root_ofs) (i64 1)))))
@@ -1671,7 +1671,7 @@
       (let root_gt u32 (call "nw::fn:pack_u32_le" (var rt0) (var rt1) (var rt2) (var rt3)))
       (if (neq (call "nl::fn:unpack_node_type" (var root_gt)) (u32 7))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -13)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -13)))))
 
       (let rsk_ofs i64 (add (var root_ofs) (i64 32)))
       (let rs0 u32 (cast u32 (slice_index (var buf) (var rsk_ofs))))
@@ -1686,14 +1686,14 @@
       ; Upfront 32-bit offset overflow guard (12 splits + alignment + slack) so arr_append never mutates before failing -9
       (if (gt (var used_size) (i64 4294965500))
         (then
-          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
+          (ret (err (struct "MorpheWriteRes") i32 (i32 -9)))))
 
       ; Atomic worst-case capacity pre-check (max 12 splits * 100B + 128B slack + vlen)
       (let worst_req i64 (add (var vlen) (i64 1328)))
       (if (gt (var worst_req) (sub (var buf_len) (var used_size)))
         (then
-          (ret (ok (struct "Lite3TelosWriteRes") i32
-                   (struct_init "Lite3TelosWriteRes" (i32 1) (var used_size) (i64 0) (var worst_req) (i64 -1) (i64 0) (i32 0))))))
+          (ret (ok (struct "MorpheWriteRes") i32
+                   (struct_init "MorpheWriteRes" (i32 1) (var used_size) (i64 0) (var worst_req) (i64 -1) (i64 0) (i32 0))))))
 
       (ret (call "fn:arr_append_from_root"
                  (var buf) (var used_size) (var root_ofs) (var new_index)
@@ -1748,8 +1748,8 @@
       (ret (ok bool i32 (bool true)))))
 
   ; Verified B-tree key erase matching Buffer::erase bit-for-bit.
-  (fn "fn:lite3_telos_erase_key"
-    (name "lite3_telos_erase_key")
+  (fn "fn:morphe_erase_key"
+    (name "morphe_erase_key")
     (export_c true)
     (vis public)
     (origin "src/buffer.cpp:1058" "sha256:be3d36f339db8031c1fa8067ee68099cf9317366f819f6bc7816967061dd526a" "lite3cpp::Buffer::erase")

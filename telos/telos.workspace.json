@@ -8,38 +8,42 @@
   "default_format": "sexpr",
   "modules": [
     {
-      "name": "lite3_hash",
-      "path": "modules/lite3_hash.telos"
+      "name": "morphe_hash",
+      "path": "modules/morphe_hash.telos"
     },
     {
-      "name": "lite3_hex",
-      "path": "modules/lite3_hex.telos"
+      "name": "morphe_hex",
+      "path": "modules/morphe_hex.telos"
     },
     {
-      "name": "lite3_key_tag",
-      "path": "modules/lite3_key_tag.telos"
+      "name": "morphe_key_tag",
+      "path": "modules/morphe_key_tag.telos"
     },
     {
-      "name": "lite3_node_layout",
-      "path": "modules/lite3_node_layout.telos"
+      "name": "morphe_node_layout",
+      "path": "modules/morphe_node_layout.telos"
     },
     {
-      "name": "lite3_btree_read",
-      "path": "modules/lite3_btree_read.telos"
+      "name": "morphe_btree_read",
+      "path": "modules/morphe_btree_read.telos"
     },
     {
-      "name": "lite3_node_write",
-      "path": "modules/lite3_node_write.telos"
+      "name": "morphe_node_write",
+      "path": "modules/morphe_node_write.telos"
     },
     {
-      "name": "lite3_btree_write",
-      "path": "modules/lite3_btree_write.telos"
+      "name": "morphe_btree_write",
+      "path": "modules/morphe_btree_write.telos"
     },
     {
-      "name": "lite3_iter",
-      "path": "modules/lite3_iter.telos"
+      "name": "morphe_btree_fast",
+      "path": "modules/morphe_btree_fast.telos"
+    },
+    {
+      "name": "morphe_iter",
+      "path": "modules/morphe_iter.telos"
     }
   ],
   "schema_version": 1,
-  "workspace_name": "lite3_telos"
+  "workspace_name": "morphe_telos"
 }

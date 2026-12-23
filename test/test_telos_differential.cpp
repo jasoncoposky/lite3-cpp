@@ -5,7 +5,7 @@
 #include "exception.hpp"
 #include "json.hpp"
 #include "lite3_legacy_oracle.hpp"
-#include "lite3_telos_shim.hpp"
+#include "morphe_telos_shim.hpp"
 #include "node.hpp"
 #include "packed_node_layout.hpp"
 #include "utils/hash.hpp"
@@ -356,7 +356,7 @@ TEST(TelosDifferentialOracle, Wave2AllValueTypesAndBitExactFloat64) {
         compare_object_key_all_ops(tv, lv, 0, hk, "root:" + std::string(k));
         EXPECT_EQ(tv.get_type(0, hk), lv.get_type(0, hk));
 
-        // Verify find_key_by_name (multi-module lite3_hash + lite3_btree_read composition)
+        // Verify find_key_by_name (multi-module morphe_hash + morphe_btree_read composition)
         const auto h1 = telos_shim::find_key(buf.data(), buf.size(), 0, hk.key, hk.hash);
         const auto h2 = telos_shim::find_key_by_name(buf.data(), buf.size(), 0, hk.key);
         EXPECT_EQ(h1.ok, h2.ok) << k;
@@ -2177,7 +2177,7 @@ TEST(TelosDifferentialOracle, Wave4IteratorAndViewIteratorParity) {
 
         // (d) Adversarial tombstone DAG bomb (8-level DAG where all 8 child pointers point to next level,
         //     all leaves hold Type::Invalid tombstones -> 8^7 = 2,097,152 paths in a 1 KiB buffer!).
-        //     Bounded step budget in lite3_telos_iter_next terminates in microseconds instead of hanging!
+        //     Bounded step budget in morphe_iter_next terminates in microseconds instead of hanging!
         constexpr size_t kLevels = 8;
         std::vector<uint8_t> dag(kLevels * config::node_size + 16, 0);
         const uint32_t tomb_ofs = static_cast<uint32_t>(kLevels * config::node_size);
@@ -2456,7 +2456,7 @@ TEST(TelosDifferentialOracle, Wave4IteratorAndViewIteratorParity) {
 }
 
 TEST(TelosDifferentialOracle, Wave4BitcastReadF64AndJsonRoundTripParity) {
-    // 1. Direct lite3_telos_read_f64 (bitcast) & Buffer/BufferView get_f64 / arr_get_f64 bit-exact parity
+    // 1. Direct morphe_read_f64 (bitcast) & Buffer/BufferView get_f64 / arr_get_f64 bit-exact parity
     {
         const std::array<uint64_t, 8> bit_patterns = {
             0x0000000000000000ULL, // +0.0
@@ -2494,15 +2494,15 @@ TEST(TelosDifferentialOracle, Wave4BitcastReadF64AndJsonRoundTripParity) {
             const std::string k = "f_" + std::to_string(i);
             const HashedKey hk(k);
 
-            // Direct C ABI call to lite3_telos_read_f64 (bitcast)
+            // Direct C ABI call to morphe_read_f64 (bitcast)
             const auto hit = telos_shim::find_key(tb.data(), tb.size(), 0, hk.key, hk.hash);
             ASSERT_TRUE(hit.ok);
-            const auto c_res = ::lite3_telos_read_f64(
+            const auto c_res = ::morphe_read_f64(
                 telos_shim::make_slice(tb.data(), tb.size()),
                 static_cast<int64_t>(hit.val_ofs));
             ASSERT_EQ(c_res.tag, 0);
             EXPECT_EQ(std::memcmp(&c_res.payload.ok, &expected, sizeof(double)), 0)
-                << "direct lite3_telos_read_f64 idx=" << i;
+                << "direct morphe_read_f64 idx=" << i;
 
             // telos_shim::read_f64
             const auto s_val = telos_shim::read_f64(tb.data(), tb.size(), hit.val_ofs);

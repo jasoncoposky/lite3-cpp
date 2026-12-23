@@ -1,13 +1,13 @@
-(module "lite3_key_tag"
+(module "morphe_key_tag"
   (ir_version 5)
 
-  (struct "Lite3TelosKeyTagDecoded"
+  (struct "MorpheKeyTagDecoded"
     (vis public)
     (field klen_with_null u32)
     (field tag_bytes u64))
 
-  (fn "fn:lite3_telos_key_tag_byte_count"
-    (name "lite3_telos_key_tag_byte_count")
+  (fn "fn:morphe_key_tag_byte_count"
+    (name "morphe_key_tag_byte_count")
     (export_c true)
     (vis public)
     (origin "include/packed_node_layout.hpp:29" "sha256:e02b63a421f3d7ac3654dce77b4b9e211677de5b1cb90b10cd6bd8c951558768" "lite3cpp::key_tag_byte_count")
@@ -29,8 +29,8 @@
 
   ; Key-tag varint encoder matching lite3cpp::encode_key_tag.
   ; Error codes: -1 = key_len > 0x3FFFFFFE (exceeds 30-bit klen_with_null), -3 = dst buffer too small.
-  (fn "fn:lite3_telos_encode_key_tag"
-    (name "lite3_telos_encode_key_tag")
+  (fn "fn:morphe_encode_key_tag"
+    (name "morphe_encode_key_tag")
     (export_c true)
     (vis public)
     (origin "include/packed_node_layout.hpp:36" "sha256:0f443de2d03280462e3741b6ace924862fc8d8e21bed606ff0808ff4502da9dd" "lite3cpp::encode_key_tag")
@@ -49,7 +49,7 @@
               (ret (err u64 i32 (i32 -3)))))
           (slice_set dst (i64 0) (cast u8 (<< (var klen) (u32 2))))
           (ret (ok u64 i32 (u64 1)))))
-      (let tb u64 (call "fn:lite3_telos_key_tag_byte_count" (cast u64 (var klen))))
+      (let tb u64 (call "fn:morphe_key_tag_byte_count" (cast u64 (var klen))))
       (let tb_i64 i64 (cast i64 (var tb)))
       (if (lt (slice_len (var dst)) (var tb_i64))
         (then
@@ -66,19 +66,19 @@
           (set b (add (var b) (i64 1)))))
       (ret (ok u64 i32 (var tb)))))
 
-  (fn "fn:lite3_telos_decode_key_tag"
-    (name "lite3_telos_decode_key_tag")
+  (fn "fn:morphe_decode_key_tag"
+    (name "morphe_decode_key_tag")
     (export_c true)
     (vis public)
     (origin "include/packed_node_layout.hpp:50" "sha256:d302e3ad87689a1e576ee09d6381d5b24ad835ce9cb93acf7ff28b633d34197d" "lite3cpp::decode_key_tag")
     (params (buf (slice u8)) (vo i64))
-    (ret (result (struct "Lite3TelosKeyTagDecoded") i32))
+    (ret (result (struct "MorpheKeyTagDecoded") i32))
     (effects read_mem)
     (body
       (let bound i64 (slice_len (var buf)))
       (if (or (lt (var vo) (i64 0)) (gte (var vo) (var bound)))
         (then
-          (ret (err (struct "Lite3TelosKeyTagDecoded") i32 (i32 -1)))))
+          (ret (err (struct "MorpheKeyTagDecoded") i32 (i32 -1)))))
       (let first u8 (slice_index (var buf) (var vo)))
       (let tb_i64 i64 (add (cast i64 (& (cast u32 (var first)) (u32 3))) (i64 1)))
       (let klen u32 (u32 0))
@@ -89,7 +89,7 @@
           (let avail i64 (sub (var bound) (var vo)))
           (if (gt (var tb_i64) (var avail))
             (then
-              (ret (err (struct "Lite3TelosKeyTagDecoded") i32 (i32 -1)))))
+              (ret (err (struct "MorpheKeyTagDecoded") i32 (i32 -1)))))
           (let raw u32 (cast u32 (var first)))
           (let b i64 (i64 1))
           (while (lt (var b) (var tb_i64))
@@ -104,14 +104,14 @@
           (set klen (>> (var raw) (u32 2)))))
       (if (eq (var klen) (u32 0))
         (then
-          (ret (err (struct "Lite3TelosKeyTagDecoded") i32 (i32 -1)))))
+          (ret (err (struct "MorpheKeyTagDecoded") i32 (i32 -1)))))
       (let rem i64 (sub (sub (var bound) (var vo)) (var tb_i64)))
       (if (gt (cast i64 (var klen)) (var rem))
         (then
-          (ret (err (struct "Lite3TelosKeyTagDecoded") i32 (i32 -1)))))
-      (ret (ok (struct "Lite3TelosKeyTagDecoded") i32 (struct_init "Lite3TelosKeyTagDecoded" (var klen) (cast u64 (var tb_i64)))))))
+          (ret (err (struct "MorpheKeyTagDecoded") i32 (i32 -1)))))
+      (ret (ok (struct "MorpheKeyTagDecoded") i32 (struct_init "MorpheKeyTagDecoded" (var klen) (cast u64 (var tb_i64)))))))
 
-  (test "test:tag_1b" (target "fn:lite3_telos_key_tag_byte_count") (args (u64 63)) (expect (u64 1)))
-  (test "test:tag_2b" (target "fn:lite3_telos_key_tag_byte_count") (args (u64 64)) (expect (u64 2)))
-  (test "test:tag_3b" (target "fn:lite3_telos_key_tag_byte_count") (args (u64 16384)) (expect (u64 3)))
-  (test "test:tag_4b" (target "fn:lite3_telos_key_tag_byte_count") (args (u64 4194304)) (expect (u64 4))))
+  (test "test:tag_1b" (target "fn:morphe_key_tag_byte_count") (args (u64 63)) (expect (u64 1)))
+  (test "test:tag_2b" (target "fn:morphe_key_tag_byte_count") (args (u64 64)) (expect (u64 2)))
+  (test "test:tag_3b" (target "fn:morphe_key_tag_byte_count") (args (u64 16384)) (expect (u64 3)))
+  (test "test:tag_4b" (target "fn:morphe_key_tag_byte_count") (args (u64 4194304)) (expect (u64 4))))

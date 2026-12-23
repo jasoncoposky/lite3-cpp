@@ -1,4 +1,4 @@
-(module "lite3_node_layout"
+(module "morphe_node_layout"
   (ir_version 5)
 
   ; Pure scalar bitfield unpackers matching include/config.hpp & include/node.hpp
@@ -74,12 +74,7 @@
                    (and (gte (slice_len (var buf)) (i64 4))
                         (lte (var ofs) (sub (slice_len (var buf)) (i64 4))))))
     (body
-      (let b0 u32 (cast u32 (slice_index (var buf) (var ofs))))
-      (let b1 u32 (cast u32 (slice_index (var buf) (add (var ofs) (i64 1)))))
-      (let b2 u32 (cast u32 (slice_index (var buf) (add (var ofs) (i64 2)))))
-      (let b3 u32 (cast u32 (slice_index (var buf) (add (var ofs) (i64 3)))))
-      (ret (| (| (var b0) (<< (var b1) (u32 8)))
-              (| (<< (var b2) (u32 16)) (<< (var b3) (u32 24)))))))
+      (ret (slice_load_u32_le (var buf) (var ofs)))))
 
   (fn "fn:read_u64_le"
     (name "read_u64_le")
@@ -93,9 +88,7 @@
                    (and (gte (slice_len (var buf)) (i64 8))
                         (lte (var ofs) (sub (slice_len (var buf)) (i64 8))))))
     (body
-      (let lo u32 (call "fn:read_u32_le" (var buf) (var ofs)))
-      (let hi u32 (call "fn:read_u32_le" (var buf) (add (var ofs) (i64 4))))
-      (ret (| (cast u64 (var lo)) (<< (cast u64 (var hi)) (u64 32))))))
+      (ret (slice_load_u64_le (var buf) (var ofs)))))
 
   (fn "fn:read_i64_le"
     (name "read_i64_le")

@@ -1,4 +1,4 @@
-(module "lite3_hex"
+(module "morphe_hex"
   (ir_version 5)
 
   (fn "fn:hex_nibble_to_ascii"
@@ -40,8 +40,8 @@
 
   ; Lowercase hex encoder matching lite3cpp::utils::hex_encode.
   ; Error codes: -3 = dst buffer too small (overflow-safe check: src.len > dst.len / 2).
-  (fn "fn:lite3_telos_hex_encode"
-    (name "lite3_telos_hex_encode")
+  (fn "fn:morphe_hex_encode"
+    (name "morphe_hex_encode")
     (export_c true)
     (vis public)
     (origin "src/utils/hex.cpp:43" "sha256:fd3e3d935e35758ca30068c2b52fe05ff8202c6c2551aeb2b4bde4a19e88544c" "lite3cpp::utils::hex_encode")
@@ -74,8 +74,8 @@
 
   ; Hex decoder matching lite3cpp::utils::hex_decode.
   ; Error codes: -1 = odd input length, -2 = invalid hex char, -3 = dst buffer too small.
-  (fn "fn:lite3_telos_hex_decode"
-    (name "lite3_telos_hex_decode")
+  (fn "fn:morphe_hex_decode"
+    (name "morphe_hex_decode")
     (export_c true)
     (vis public)
     (origin "src/utils/hex.cpp:27" "sha256:13196db538cebf25c05ffe73b60dc6dfad1a2ff5beff26e2196253fbb1054c25" "lite3cpp::utils::hex_decode")

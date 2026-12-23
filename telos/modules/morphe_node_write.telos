@@ -1,7 +1,7 @@
-(module "lite3_node_write"
+(module "morphe_node_write"
   (ir_version 5)
 
-  (import "lite3_node_layout" (as "nl"))
+  (import "morphe_node_layout" (as "nl"))
 
   ; Pure scalar bitfield packers & alignment helpers matching include/node.hpp & src/buffer.cpp
   (fn "fn:pack_gen_type"
@@ -55,7 +55,7 @@
       (let mask i64 (sub (var alignment) (i64 1)))
       (ret (& (sub (var alignment) (& (var ofs) (var mask))) (var mask)))))
 
-  ; Mutable-slice readers sharing exact bitfield unpackers from lite3_node_layout
+  ; Mutable-slice readers sharing exact bitfield unpackers from morphe_node_layout
   (fn "fn:mut_read_u32_le"
     (name "mut_read_u32_le")
     (export_c false)
@@ -68,11 +68,7 @@
                    (and (gte (slice_len (var buf)) (i64 4))
                         (lte (var ofs) (sub (slice_len (var buf)) (i64 4))))))
     (body
-      (let b0 u32 (cast u32 (slice_index (var buf) (var ofs))))
-      (let b1 u32 (cast u32 (slice_index (var buf) (add (var ofs) (i64 1)))))
-      (let b2 u32 (cast u32 (slice_index (var buf) (add (var ofs) (i64 2)))))
-      (let b3 u32 (cast u32 (slice_index (var buf) (add (var ofs) (i64 3)))))
-      (ret (call "fn:pack_u32_le" (var b0) (var b1) (var b2) (var b3)))))
+      (ret (slice_load_u32_le (var buf) (var ofs)))))
 
   (fn "fn:mut_node_gen"
     (name "mut_node_gen")
@@ -212,10 +208,7 @@
                    (and (gte (slice_len (var buf)) (i64 4))
                         (lte (var ofs) (sub (slice_len (var buf)) (i64 4))))))
     (body
-      (slice_set buf (var ofs) (cast u8 (& (var v) (u32 255))))
-      (slice_set buf (add (var ofs) (i64 1)) (cast u8 (& (>> (var v) (u32 8)) (u32 255))))
-      (slice_set buf (add (var ofs) (i64 2)) (cast u8 (& (>> (var v) (u32 16)) (u32 255))))
-      (slice_set buf (add (var ofs) (i64 3)) (cast u8 (& (>> (var v) (u32 24)) (u32 255))))
+      (slice_store_u32_le buf (var ofs) (var v))
       (ret)))
 
   (fn "fn:write_u64_le"
@@ -230,16 +223,7 @@
                    (and (gte (slice_len (var buf)) (i64 8))
                         (lte (var ofs) (sub (slice_len (var buf)) (i64 8))))))
     (body
-      (let lo u32 (cast u32 (& (var v) (u64 4294967295))))
-      (let hi u32 (cast u32 (>> (var v) (u64 32))))
-      (slice_set buf (var ofs) (cast u8 (& (var lo) (u32 255))))
-      (slice_set buf (add (var ofs) (i64 1)) (cast u8 (& (>> (var lo) (u32 8)) (u32 255))))
-      (slice_set buf (add (var ofs) (i64 2)) (cast u8 (& (>> (var lo) (u32 16)) (u32 255))))
-      (slice_set buf (add (var ofs) (i64 3)) (cast u8 (& (>> (var lo) (u32 24)) (u32 255))))
-      (slice_set buf (add (var ofs) (i64 4)) (cast u8 (& (var hi) (u32 255))))
-      (slice_set buf (add (var ofs) (i64 5)) (cast u8 (& (>> (var hi) (u32 8)) (u32 255))))
-      (slice_set buf (add (var ofs) (i64 6)) (cast u8 (& (>> (var hi) (u32 16)) (u32 255))))
-      (slice_set buf (add (var ofs) (i64 7)) (cast u8 (& (>> (var hi) (u32 24)) (u32 255))))
+      (slice_store_u64_le buf (var ofs) (var v))
       (ret)))
 
   (fn "fn:write_i64_le"

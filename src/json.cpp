@@ -2,7 +2,7 @@
 #include "buffer.hpp"
 #include "exception.hpp"
 #include "lite3_legacy_oracle.hpp"
-#include "lite3_telos_shim.hpp"
+#include "morphe_telos_shim.hpp"
 #include "observability.hpp"
 #include "utils/hex.hpp"
 #include "yyjson.h"
@@ -104,7 +104,7 @@ static void walk_btree_node_legacy(const uint8_t *base, size_t bound,
 }
 
 // Direct internal in-order B-tree traversal over an immutable Buffer.
-// Routes through Z3-verified lite3_telos_iter_init/next when LITE3CPP_USE_TELOS=1.
+// Routes through Z3-verified morphe_iter_init/next when LITE3CPP_USE_TELOS=1.
 template <bool IsArray, typename Fn>
 static void walk_btree_node(const uint8_t *base, size_t bound, size_t node_ofs,
                             Fn &&fn) {

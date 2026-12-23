@@ -1,9 +1,9 @@
-(module "lite3_iter"
+(module "morphe_iter"
   (ir_version 5)
 
-  (import "lite3_key_tag" (as "kt"))
-  (import "lite3_node_layout" (as "nl"))
-  (import "lite3_node_write" (as "nw"))
+  (import "morphe_key_tag" (as "kt"))
+  (import "morphe_node_layout" (as "nl"))
+  (import "morphe_node_write" (as "nw"))
 
   ; Verified in-order B-tree iterator step result.
   ; Status codes:
@@ -13,7 +13,7 @@
   ;   -3 = corrupt key tag in buffer
   ;   -4 = corrupt B-tree: max height exceeded (depth > tree_height_max = 9)
   ;   -5 = corrupt value offset (val_ofs out of bounds)
-  (struct "Lite3TelosIterStep"
+  (struct "MorpheIterStep"
     (vis public)
     (field status i32)
     (field new_depth i32)
@@ -69,7 +69,7 @@
     (vis private)
     (origin "src/iterator.cpp:103" "sha256:83e8057b41ca37fcc00c1cc794bbd342d8971b51ccfc566d71a6dbf875f7f11b" "lite3cpp::Iterator::find_next")
     (params (buf (slice u8)) (is_array bool) (node_gen u32) (cur_depth i32) (stack (mut_slice u8)))
-    (ret (result (struct "Lite3TelosIterStep") i32))
+    (ret (result (struct "MorpheIterStep") i32))
     (effects read_mem write_mem)
     (requires (and (gte (slice_len (var stack)) (i64 160))
                    (and (gte (slice_len (var buf)) (i64 96))
@@ -106,13 +106,13 @@
           (let cur_ofs i64 (call "fn:pack_i64_from_u32s" (var o_lo) (var o_hi)))
           (if (or (lt (var cur_ofs) (i64 0)) (gt (var cur_ofs) (var max_node_ofs)))
             (then
-              (ret (ok (struct "Lite3TelosIterStep") i32
-                       (struct_init "Lite3TelosIterStep" (i32 -2) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+              (ret (ok (struct "MorpheIterStep") i32
+                       (struct_init "MorpheIterStep" (i32 -2) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
           (let kc_raw u32 (call "nl::fn:node_key_count_raw" (var buf) (var cur_ofs)))
           (if (gt (var kc_raw) (u32 7))
             (then
-              (ret (ok (struct "Lite3TelosIterStep") i32
-                       (struct_init "Lite3TelosIterStep" (i32 -2) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+              (ret (ok (struct "MorpheIterStep") i32
+                       (struct_init "MorpheIterStep" (i32 -2) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
           (let kc i64 (cast i64 (var kc_raw)))
           (let k_lo u32 (call "nw::fn:pack_u32_le"
                               (cast u32 (slice_index (var stack) (add (var frame_ofs) (i64 8))))
@@ -127,8 +127,8 @@
           (let kidx i64 (call "fn:pack_i64_from_u32s" (var k_lo) (var k_hi)))
           (if (lt (var kidx) (i64 0))
             (then
-              (ret (ok (struct "Lite3TelosIterStep") i32
-                       (struct_init "Lite3TelosIterStep" (i32 -2) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+              (ret (ok (struct "MorpheIterStep") i32
+                       (struct_init "MorpheIterStep" (i32 -2) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
           (if (gte (var kidx) (var kc))
             (then
               (set depth (sub (var depth) (i32 1))))
@@ -141,35 +141,35 @@
                 (then
                   (set val_ofs (var kv_ofs)))
                 (else
-                  (match (call "kt::fn:lite3_telos_decode_key_tag" (var buf) (var kv_ofs))
+                  (match (call "kt::fn:morphe_decode_key_tag" (var buf) (var kv_ofs))
                     (arm "Ok" dec
                       (let klen_i64 i64 (cast i64 (field (var dec) klen_with_null)))
                       (let tb_i64 i64 (cast i64 (field (var dec) tag_bytes)))
                       (if (or (lt (var klen_i64) (i64 1))
                               (or (lt (var tb_i64) (i64 1)) (gt (var tb_i64) (i64 4))))
                         (then
-                          (ret (ok (struct "Lite3TelosIterStep") i32
-                                   (struct_init "Lite3TelosIterStep" (i32 -3) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+                          (ret (ok (struct "MorpheIterStep") i32
+                                   (struct_init "MorpheIterStep" (i32 -3) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
                       (if (or (lt (var kv_ofs) (i64 0)) (gt (var kv_ofs) (sub (var buf_len) (var tb_i64))))
                         (then
-                          (ret (ok (struct "Lite3TelosIterStep") i32
-                                   (struct_init "Lite3TelosIterStep" (i32 -3) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+                          (ret (ok (struct "MorpheIterStep") i32
+                                   (struct_init "MorpheIterStep" (i32 -3) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
                       (let k_ofs i64 (add (var kv_ofs) (var tb_i64)))
                       (if (gt (var klen_i64) (sub (var buf_len) (var k_ofs)))
                         (then
-                          (ret (ok (struct "Lite3TelosIterStep") i32
-                                   (struct_init "Lite3TelosIterStep" (i32 -3) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+                          (ret (ok (struct "MorpheIterStep") i32
+                                   (struct_init "MorpheIterStep" (i32 -3) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
                       (set key_ofs (var k_ofs))
                       (set key_len (sub (var klen_i64) (i64 1)))
                       (set val_ofs (add (var k_ofs) (var klen_i64))))
                     (arm "Err" e
                       (let _err i32 (var e))
-                      (ret (ok (struct "Lite3TelosIterStep") i32
-                               (struct_init "Lite3TelosIterStep" (i32 -3) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))))
+                      (ret (ok (struct "MorpheIterStep") i32
+                               (struct_init "MorpheIterStep" (i32 -3) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))))
               (if (or (lt (var val_ofs) (i64 0)) (gte (var val_ofs) (var buf_len)))
                 (then
-                  (ret (ok (struct "Lite3TelosIterStep") i32
-                           (struct_init "Lite3TelosIterStep" (i32 -5) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+                  (ret (ok (struct "MorpheIterStep") i32
+                           (struct_init "MorpheIterStep" (i32 -5) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
               (let val_type u8 (slice_index (var buf) (var val_ofs)))
               (let next_idx i64 (add (var kidx) (i64 1)))
               (let ni_u64 u64 (cast u64 (var next_idx)))
@@ -197,13 +197,13 @@
                     (body
                       (if (gte (var depth) (i32 9))
                         (then
-                          (ret (ok (struct "Lite3TelosIterStep") i32
-                                   (struct_init "Lite3TelosIterStep" (i32 -4) (var depth) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+                          (ret (ok (struct "MorpheIterStep") i32
+                                   (struct_init "MorpheIterStep" (i32 -4) (var depth) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
                       (let c_ofs i64 (cast i64 (var child_u32)))
                       (if (or (lt (var c_ofs) (i64 0)) (gt (var c_ofs) (var max_node_ofs)))
                         (then
-                          (ret (ok (struct "Lite3TelosIterStep") i32
-                                   (struct_init "Lite3TelosIterStep" (i32 -2) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+                          (ret (ok (struct "MorpheIterStep") i32
+                                   (struct_init "MorpheIterStep" (i32 -2) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
                       (set depth (add (var depth) (i32 1)))
                       (let cf_ofs i64 (call "fn:iter_frame_ofs" (var depth)))
                       (let co_u64 u64 (cast u64 (var c_ofs)))
@@ -237,43 +237,43 @@
                       (set depth (sub (var depth) (i32 1)))))))
               (if (neq (cast u32 (var val_type)) (u32 8))
                 (then
-                  (ret (ok (struct "Lite3TelosIterStep") i32
-                           (struct_init "Lite3TelosIterStep" (i32 1) (var depth) (var is_array) (var node_gen) (var key_ofs) (var key_len) (var val_ofs) (var val_type))))))))))
+                  (ret (ok (struct "MorpheIterStep") i32
+                           (struct_init "MorpheIterStep" (i32 1) (var depth) (var is_array) (var node_gen) (var key_ofs) (var key_len) (var val_ofs) (var val_type))))))))))
       (if (gte (var depth) (i32 0))
         (then
-          (ret (ok (struct "Lite3TelosIterStep") i32
-                   (struct_init "Lite3TelosIterStep" (i32 -2) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
-      (ret (ok (struct "Lite3TelosIterStep") i32
-               (struct_init "Lite3TelosIterStep" (i32 0) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+          (ret (ok (struct "MorpheIterStep") i32
+                   (struct_init "MorpheIterStep" (i32 -2) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+      (ret (ok (struct "MorpheIterStep") i32
+               (struct_init "MorpheIterStep" (i32 0) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
 
   ; Initialize B-tree in-order cursor at node_ofs and yield first live entry.
-  (fn "fn:lite3_telos_iter_init"
-    (name "lite3_telos_iter_init")
+  (fn "fn:morphe_iter_init"
+    (name "morphe_iter_init")
     (export_c true)
     (vis public)
     (origin "src/iterator.cpp:22" "sha256:7099615e3cf08b1e81db04e38dee931452cebf6df386a3b540414a8cf8b1f656" "lite3cpp::Iterator::Iterator")
     (params (buf (slice u8)) (node_ofs i64) (stack (mut_slice u8)))
-    (ret (result (struct "Lite3TelosIterStep") i32))
+    (ret (result (struct "MorpheIterStep") i32))
     (effects read_mem write_mem)
     (body
       (if (lt (slice_len (var stack)) (i64 160))
         (then
-          (ret (err (struct "Lite3TelosIterStep") i32 (i32 -1)))))
+          (ret (err (struct "MorpheIterStep") i32 (i32 -1)))))
       (let buf_len i64 (slice_len (var buf)))
       (if (lt (var buf_len) (i64 96))
         (then
-          (ret (ok (struct "Lite3TelosIterStep") i32
-                   (struct_init "Lite3TelosIterStep" (i32 0) (i32 -1) (bool false) (u32 0) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+          (ret (ok (struct "MorpheIterStep") i32
+                   (struct_init "MorpheIterStep" (i32 0) (i32 -1) (bool false) (u32 0) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
       (let max_node_ofs i64 (sub (var buf_len) (i64 96)))
       (if (or (lt (var node_ofs) (i64 0)) (gt (var node_ofs) (var max_node_ofs)))
         (then
-          (ret (ok (struct "Lite3TelosIterStep") i32
-                   (struct_init "Lite3TelosIterStep" (i32 0) (i32 -1) (bool false) (u32 0) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+          (ret (ok (struct "MorpheIterStep") i32
+                   (struct_init "MorpheIterStep" (i32 0) (i32 -1) (bool false) (u32 0) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
       (let start_type u32 (cast u32 (call "nl::fn:node_type" (var buf) (var node_ofs))))
       (if (not (call "fn:iter_is_container_type" (var start_type)))
         (then
-          (ret (ok (struct "Lite3TelosIterStep") i32
-                   (struct_init "Lite3TelosIterStep" (i32 0) (i32 -1) (bool false) (u32 0) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+          (ret (ok (struct "MorpheIterStep") i32
+                   (struct_init "MorpheIterStep" (i32 0) (i32 -1) (bool false) (u32 0) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
       (let node_gen u32 (call "nl::fn:node_gen" (var buf) (var node_ofs)))
       (let is_array bool (eq (var start_type) (u32 7)))
       (let depth i32 (i32 0))
@@ -314,13 +314,13 @@
             (else
               (if (gte (var depth) (i32 9))
                 (then
-                  (ret (ok (struct "Lite3TelosIterStep") i32
-                           (struct_init "Lite3TelosIterStep" (i32 -4) (var depth) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+                  (ret (ok (struct "MorpheIterStep") i32
+                           (struct_init "MorpheIterStep" (i32 -4) (var depth) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
               (let child_ofs i64 (cast i64 (var c0)))
               (if (or (lt (var child_ofs) (i64 0)) (gt (var child_ofs) (var max_node_ofs)))
                 (then
-                  (ret (ok (struct "Lite3TelosIterStep") i32
-                           (struct_init "Lite3TelosIterStep" (i32 -2) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+                  (ret (ok (struct "MorpheIterStep") i32
+                           (struct_init "MorpheIterStep" (i32 -2) (i32 -1) (var is_array) (var node_gen) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
               (set depth (add (var depth) (i32 1)))
               (let cf_ofs i64 (call "fn:iter_frame_ofs" (var depth)))
               (let co_u64 u64 (cast u64 (var child_ofs)))
@@ -346,29 +346,29 @@
       (ret (call "fn:iter_step_from_stack" (var buf) (var is_array) (var node_gen) (var depth) (var stack)))))
 
   ; Advance B-tree in-order cursor from current stack state to next live entry.
-  (fn "fn:lite3_telos_iter_next"
-    (name "lite3_telos_iter_next")
+  (fn "fn:morphe_iter_next"
+    (name "morphe_iter_next")
     (export_c true)
     (vis public)
     (origin "src/iterator.cpp:103" "sha256:83e8057b41ca37fcc00c1cc794bbd342d8971b51ccfc566d71a6dbf875f7f11b" "lite3cpp::Iterator::find_next")
     (params (buf (slice u8)) (is_array bool) (cur_depth i32) (stack (mut_slice u8)))
-    (ret (result (struct "Lite3TelosIterStep") i32))
+    (ret (result (struct "MorpheIterStep") i32))
     (effects read_mem write_mem)
     (body
       (if (lt (slice_len (var stack)) (i64 160))
         (then
-          (ret (err (struct "Lite3TelosIterStep") i32 (i32 -1)))))
+          (ret (err (struct "MorpheIterStep") i32 (i32 -1)))))
       (if (or (lt (var cur_depth) (i32 -1)) (gt (var cur_depth) (i32 9)))
         (then
-          (ret (err (struct "Lite3TelosIterStep") i32 (i32 -1)))))
+          (ret (err (struct "MorpheIterStep") i32 (i32 -1)))))
       (if (lt (slice_len (var buf)) (i64 96))
         (then
-          (ret (ok (struct "Lite3TelosIterStep") i32
-                   (struct_init "Lite3TelosIterStep" (i32 0) (i32 -1) (var is_array) (u32 0) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+          (ret (ok (struct "MorpheIterStep") i32
+                   (struct_init "MorpheIterStep" (i32 0) (i32 -1) (var is_array) (u32 0) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
       (if (lt (var cur_depth) (i32 0))
         (then
-          (ret (ok (struct "Lite3TelosIterStep") i32
-                   (struct_init "Lite3TelosIterStep" (i32 0) (i32 -1) (var is_array) (u32 0) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
+          (ret (ok (struct "MorpheIterStep") i32
+                   (struct_init "MorpheIterStep" (i32 0) (i32 -1) (var is_array) (u32 0) (i64 0) (i64 0) (i64 0) (cast u8 (u32 8)))))))
       (ret (call "fn:iter_step_from_stack" (var buf) (var is_array) (u32 0) (var cur_depth) (var stack)))))
 
   (test "test:container_obj" (target "fn:iter_is_container_type") (args (u32 6)) (expect (bool true)))
