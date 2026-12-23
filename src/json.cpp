@@ -141,6 +141,9 @@ static void walk_btree_node(const uint8_t *base, size_t bound, size_t node_ofs,
           reinterpret_cast<const char *>(base + step.key_ofs), step.key_len);
       fn(key_sv, step.val_ofs);
     }
+    if (step.new_depth < 0) {
+      break;
+    }
     step =
         telos_shim::iter_next(base, bound, IsArray, step.new_depth, stack_buf);
   }

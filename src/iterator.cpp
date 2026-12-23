@@ -54,14 +54,9 @@ Iterator::Iterator(const Buffer *buffer, size_t /*ofs*/, size_t node_offset,
   m_initial_node_generation = step.node_gen;
   m_is_array = step.is_array;
   m_depth = step.new_depth;
-  if (m_depth >= 0) {
-    for (int d = 0; d <= m_depth && d <= static_cast<int>(config::tree_height_max); ++d) {
-      telos_shim::iter_unpack_frame(stack_buf, d, m_stack[d].offset,
-                                    m_stack[d].key_index);
-    }
-  } else {
-    telos_shim::iter_unpack_frame(stack_buf, 0, m_stack[0].offset,
-                                  m_stack[0].key_index);
+  for (int d = 0; d <= m_depth && d <= static_cast<int>(config::tree_height_max); ++d) {
+    telos_shim::iter_unpack_frame(stack_buf, d, m_stack[d].offset,
+                                  m_stack[d].key_index);
   }
   m_current_value.key =
       m_is_array ? std::string_view{}
@@ -296,14 +291,9 @@ ViewIterator::ViewIterator(const uint8_t *base, size_t bound,
   }
   m_is_array = step.is_array;
   m_depth = step.new_depth;
-  if (m_depth >= 0) {
-    for (int d = 0; d <= m_depth && d <= static_cast<int>(config::tree_height_max); ++d) {
-      telos_shim::iter_unpack_frame(stack_buf, d, m_stack[d].offset,
-                                    m_stack[d].key_index);
-    }
-  } else {
-    telos_shim::iter_unpack_frame(stack_buf, 0, m_stack[0].offset,
-                                  m_stack[0].key_index);
+  for (int d = 0; d <= m_depth && d <= static_cast<int>(config::tree_height_max); ++d) {
+    telos_shim::iter_unpack_frame(stack_buf, d, m_stack[d].offset,
+                                  m_stack[d].key_index);
   }
   m_current_value.key =
       m_is_array ? std::string_view{}

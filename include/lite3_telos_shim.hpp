@@ -5,7 +5,6 @@
 
 #include "lite3_telos.h"
 
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -506,6 +505,10 @@ inline void iter_pack_frame(uint8_t* stack_buf,
                             int depth,
                             size_t offset,
                             int key_index) noexcept {
+    if (stack_buf == nullptr || depth < 0 ||
+        static_cast<size_t>(depth) >= kIterStackFrames) [[unlikely]] {
+        return;
+    }
     const uint64_t o = static_cast<uint64_t>(static_cast<int64_t>(offset));
     const uint64_t k = static_cast<uint64_t>(static_cast<int64_t>(key_index));
     const size_t base = static_cast<size_t>(depth) * 16u;
@@ -519,6 +522,12 @@ inline void iter_unpack_frame(const uint8_t* stack_buf,
                               int depth,
                               size_t& offset,
                               int& key_index) noexcept {
+    if (stack_buf == nullptr || depth < 0 ||
+        static_cast<size_t>(depth) >= kIterStackFrames) [[unlikely]] {
+        offset = 0;
+        key_index = 0;
+        return;
+    }
     uint64_t o = 0;
     uint64_t k = 0;
     const size_t base = static_cast<size_t>(depth) * 16u;

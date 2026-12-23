@@ -11,7 +11,7 @@ option(LITE3CPP_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehavior
 option(LITE3CPP_BUILD_TESTS "Build lite3-cpp tests, examples, and benchmarks" OFF)
 option(LITE3CPP_BUILD_COMPARE_BENCHMARK "Build head-to-head comparison benchmark (lite3 C, FlexBuffers, yyjson)" OFF)
 option(LITE3CPP_DISABLE_OBSERVABILITY "Disable observability features for performance" ON)
-option(LITE3CPP_USE_TELOS "Link verified Telos Wave 1-2 static library" ON)
+option(LITE3CPP_USE_TELOS "Link verified Telos static library (Waves 1-4)" ON)
 
 add_library(lite3-cpp STATIC
     src/buffer.cpp
