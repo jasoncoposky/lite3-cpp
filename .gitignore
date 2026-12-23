@@ -64,6 +64,7 @@ _deps/
 # CMake files
 CMakeCache.txt
 CMakeFiles/
+CMakeUserPresets.json
 cmake_install.cmake
 install/
 CTestTestfile.cmake

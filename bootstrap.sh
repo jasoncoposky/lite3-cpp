@@ -113,7 +113,7 @@ else
         -DLITE3CPP_USE_TELOS="${USE_TELOS}"
 
     echo "==> Building Morphe (${BUILD_DIR})..."
-    cmake --build "${ROOT_DIR}/${BUILD_DIR}" --parallel
+    cmake --build "${ROOT_DIR}/${BUILD_DIR}" --parallel "$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
     if [[ "${RUN_TESTS}" -eq 1 ]]; then
         echo "==> Running CTest (${BUILD_DIR})..."
@@ -121,7 +121,7 @@ else
     fi
 fi
 
-if [[ -f "${ROOT_DIR}/${BUILD_DIR}/test_telos_differential" ]]; then
+if grep -q "test_telos_differential" "${ROOT_DIR}/${BUILD_DIR}/CTestTestfile.cmake" 2>/dev/null; then
     CORE_STATUS="Telos verified Waves 1-4 core"
 else
     CORE_STATUS="Pure C++20 fallback"

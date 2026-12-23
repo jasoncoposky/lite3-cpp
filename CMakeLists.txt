@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.20)
 project(lite3-cpp)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -41,22 +41,23 @@ if(NOT "${YYJSON_DIR}" STREQUAL "")
     endif()
 endif()
 
-if(EXISTS "${_morphe_yyjson_src}/yyjson.c")
+if(_morphe_yyjson_src AND EXISTS "${_morphe_yyjson_src}/yyjson.c")
     message(STATUS "lite3-cpp: using local yyjson (${_morphe_yyjson_src})")
 else()
+    if(NOT "${YYJSON_DIR}" STREQUAL "")
+        message(WARNING "lite3-cpp: YYJSON_DIR='${YYJSON_DIR}' does not contain yyjson.c; falling back to FetchContent")
+    endif()
     message(STATUS "lite3-cpp: local yyjson not found; fetching yyjson 0.10.0 via FetchContent")
     include(FetchContent)
     FetchContent_Declare(
-        yyjson
+        morphe_yyjson
         GIT_REPOSITORY https://github.com/ibireme/yyjson.git
         GIT_TAG 0.10.0
         GIT_SHALLOW TRUE
+        SOURCE_SUBDIR src
     )
-    FetchContent_GetProperties(yyjson)
-    if(NOT yyjson_POPULATED)
-        FetchContent_Populate(yyjson)
-    endif()
-    set(_morphe_yyjson_src "${yyjson_SOURCE_DIR}/src")
+    FetchContent_MakeAvailable(morphe_yyjson)
+    set(_morphe_yyjson_src "${morphe_yyjson_SOURCE_DIR}/src")
 endif()
 
 add_library(lite3-cpp STATIC
