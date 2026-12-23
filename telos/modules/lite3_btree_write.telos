@@ -300,7 +300,9 @@
       (if (not (var is_append))
         (then
           (let k_dst i64 (add (var start) (var key_tag_size)))
-          (slice_copy (var buf) (var k_dst) (var key) (i64 0) (var key_len))
+          (if (gt (var key_len) (i64 0))
+            (then
+              (slice_copy (var buf) (var k_dst) (var key) (i64 0) (var key_len))))
           (slice_set buf (add (var k_dst) (var key_len)) (cast u8 (u32 0)))))
 
       (ret (call "fn:write_val_and_key_tag"
@@ -765,7 +767,7 @@
       (and (gte (var node_ofs) (i64 0))
       (and (lte (var node_ofs) (sub (var cur_used) (i64 96)))
       (and (gte (var depth) (i32 0))
-      (and (lte (var depth) (i32 12))
+      (and (lte (var depth) (i32 11))
       (and (or (eq (var parent_ofs) (i64 -1))
                (and (gte (var parent_ofs) (i64 0))
                     (lte (var parent_ofs) (sub (var cur_used) (i64 96)))))
@@ -883,7 +885,7 @@
                (and (gte (var start_parent_ofs) (i64 0))
                     (lte (var start_parent_ofs) (sub (var used_size) (i64 96)))))
       (and (gte (var start_depth) (i32 0))
-      (and (lte (var start_depth) (i32 13))
+      (and (lte (var start_depth) (i32 12))
       (and (gte (var val_len) (i64 0))
       (and (lte (var val_len) (i64 4294967295))
       (and (gte (var align_bytes) (i64 1))
@@ -913,6 +915,9 @@
           (if (gt (var node_ofs) (sub (var used_size) (i64 96)))
             (then
               (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -5)))))
+          (if (gt (var depth) (i32 11))
+            (then
+              (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -4)))))
           (let sk_ofs i64 (add (var node_ofs) (i64 32)))
           (let nsk0 u32 (cast u32 (slice_index (var buf) (var sk_ofs))))
           (let nsk1 u32 (cast u32 (slice_index (var buf) (add (var sk_ofs) (i64 1)))))
@@ -1136,7 +1141,7 @@
                    (gt (var start_parent_ofs) (sub (var used_size) (i64 96)))))
         (then
           (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -6)))))
-      (if (or (lt (var start_depth) (i32 0)) (gt (var start_depth) (i32 13)))
+      (if (or (lt (var start_depth) (i32 0)) (gt (var start_depth) (i32 12)))
         (then
           (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -4)))))
       (let key_len i64 (slice_len (var key)))
@@ -1677,6 +1682,11 @@
                                (call "nw::fn:pack_u32_le" (var rs0) (var rs1) (var rs2) (var rs3))))
 
       (let vlen i64 (call "fn:calc_val_total_len" (cast u32 (var val_type)) (var val_len)))
+
+      ; Upfront 32-bit offset overflow guard (12 splits + alignment + slack) so arr_append never mutates before failing -9
+      (if (gt (var used_size) (i64 4294965500))
+        (then
+          (ret (err (struct "Lite3TelosWriteRes") i32 (i32 -9)))))
 
       ; Atomic worst-case capacity pre-check (max 12 splits * 100B + 128B slack + vlen)
       (let worst_req i64 (add (var vlen) (i64 1328)))

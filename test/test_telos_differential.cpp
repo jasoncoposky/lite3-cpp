@@ -1537,4 +1537,374 @@ TEST(TelosDifferentialOracle, Wave3ErrorAndExceptionParity) {
     }
 }
 
+TEST(TelosDifferentialOracle, Wave3EdgeCasesDepthViewsCollisionsAndCorruptionParity) {
+    // 1. Non-cyclic 13-node linear chain (depth 12 -> -4 max height exceeded) + depth-11 OOB child (-5 beats -4)
+    {
+        auto build_linear_chain = [](Type node_type, size_t num_nodes, bool oob_last_child) {
+            std::vector<uint8_t> raw(num_nodes * config::node_size, 0);
+            for (size_t i = 0; i < num_nodes; ++i) {
+                MutableNodeView n(reinterpret_cast<PackedNodeLayout*>(raw.data() + i * config::node_size));
+                n.set_gen_type(1, node_type);
+                if (i + 1 < num_nodes) {
+                    n.set_child_offset(0, static_cast<uint32_t>((i + 1) * config::node_size));
+                } else if (oob_last_child) {
+                    n.set_child_offset(0, 0xFFFF0000u);
+                }
+            }
+            return raw;
+        };
+
+        // 13 nodes: depth 0..12 -> depth 12 exceeds config::tree_height_max + 2 (11)
+        const auto chain13_obj = build_linear_chain(Type::Object, 13, false);
+        {
+            Buffer tb(chain13_obj);
+            legacy::BufferLegacy lb(chain13_obj);
+            expect_exception_parity(
+                [&] { tb.set_i64(0, "deep", 1); return 0; },
+                [&] { lb.set_i64(0, "deep", 1); return 0; },
+                "non-cyclic 13-node object set_i64 -> -4");
+        }
+        const auto chain13_arr = build_linear_chain(Type::Array, 13, false);
+        {
+            Buffer tb(chain13_arr);
+            legacy::BufferLegacy lb(chain13_arr);
+            expect_exception_parity(
+                [&] { tb.arr_append_i64(0, 1); return 0; },
+                [&] { lb.arr_append_i64(0, 1); return 0; },
+                "non-cyclic 13-node array arr_append_i64 -> -4");
+        }
+
+        // 12 nodes (depth 0..11) where depth-11 node points to an OOB child -> -5 MUST beat -4!
+        const auto chain12_oob_obj = build_linear_chain(Type::Object, 12, true);
+        {
+            Buffer tb(chain12_oob_obj);
+            legacy::BufferLegacy lb(chain12_oob_obj);
+            expect_exception_parity(
+                [&] { tb.set_i64(0, "deep_oob", 1); return 0; },
+                [&] { lb.set_i64(0, "deep_oob", 1); return 0; },
+                "depth-11 OOB child object set_i64 -> -5 beats -4");
+        }
+        const auto chain12_oob_arr = build_linear_chain(Type::Array, 12, true);
+        {
+            Buffer tb(chain12_oob_arr);
+            legacy::BufferLegacy lb(chain12_oob_arr);
+            expect_exception_parity(
+                [&] { tb.arr_append_i64(0, 1); return 0; },
+                [&] { lb.arr_append_i64(0, 1); return 0; },
+                "depth-11 OOB child array arr_append_i64 -> -5 beats -4");
+        }
+    }
+
+    // 2. set_bytes_aligned_uninitialized overwriting both aligned (in-place) and unaligned (append-fallback) slots + empty key
+    {
+        Buffer tb;
+        legacy::BufferLegacy lb;
+        tb.init_object();
+        lb.init_object();
+
+        // Empty key write & overwrite (guards slice_copy len == 0 / nullptr)
+        tb.set_i64(0, "", 123);
+        lb.set_i64(0, "", 123);
+        tb.set_str(0, "", "empty_key_val");
+        lb.set_str(0, "", "empty_key_val");
+        expect_wire_bit_exact(tb, lb, "empty key set & overwrite");
+
+        // (a) Initial 16B-aligned slot -> overwrite with same-size 16B-aligned uninitialized (MUST be in-place!)
+        auto t_al = tb.set_bytes_aligned_uninitialized(0, "al16", 32, 16);
+        auto l_al = lb.set_bytes_aligned_uninitialized(0, "al16", 32, 16);
+        ASSERT_EQ(t_al.size(), 32u);
+        ASSERT_EQ(l_al.size(), 32u);
+        for (size_t i = 0; i < 32; ++i) {
+            t_al[i] = static_cast<std::byte>(0x10 + i);
+            l_al[i] = static_cast<std::byte>(0x10 + i);
+        }
+        const size_t sz_before_inplace = tb.size();
+        auto t_al2 = tb.set_bytes_aligned_uninitialized(0, "al16", 32, 16);
+        auto l_al2 = lb.set_bytes_aligned_uninitialized(0, "al16", 32, 16);
+        EXPECT_EQ(tb.size(), sz_before_inplace);
+        EXPECT_EQ(lb.size(), sz_before_inplace);
+        EXPECT_EQ((reinterpret_cast<const uint8_t*>(t_al2.data()) - tb.data()) % 16u, 0u);
+        EXPECT_EQ((reinterpret_cast<const uint8_t*>(l_al2.data()) - lb.data()) % 16u, 0u);
+        for (size_t i = 0; i < 32; ++i) {
+            t_al2[i] = static_cast<std::byte>(0xA0 + i);
+            l_al2[i] = static_cast<std::byte>(0xA0 + i);
+        }
+        expect_wire_bit_exact(tb, lb, "aligned uninitialized in-place overwrite");
+
+        // (b) Find/create an unaligned same-size bytes slot, then overwrite with 16B-aligned uninitialized (MUST append!)
+        tb.set_i64(0, "pad_nudge", 1);
+        lb.set_i64(0, "pad_nudge", 1);
+        const std::vector<std::byte> raw32(32, std::byte{0x55});
+        // Pick a key name whose payload offset is guaranteed NOT 16B aligned
+        std::string unaligned_key = "u";
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            Buffer probe_b(tb.data(), tb.size());
+            probe_b.set_bytes(0, unaligned_key, raw32);
+            auto sp = probe_b.get_bytes(0, unaligned_key);
+            if ((reinterpret_cast<const uint8_t*>(sp.data()) - probe_b.data()) % 16u != 0u) {
+                break;
+            }
+            unaligned_key.push_back('x');
+        }
+        tb.set_bytes(0, unaligned_key, raw32);
+        lb.set_bytes(0, unaligned_key, raw32);
+        auto sp_pre = tb.get_bytes(0, unaligned_key);
+        ASSERT_NE((reinterpret_cast<const uint8_t*>(sp_pre.data()) - tb.data()) % 16u, 0u);
+
+        const size_t sz_before_fallback = tb.size();
+        auto t_fb = tb.set_bytes_aligned_uninitialized(0, unaligned_key, 32, 16);
+        auto l_fb = lb.set_bytes_aligned_uninitialized(0, unaligned_key, 32, 16);
+        EXPECT_GT(tb.size(), sz_before_fallback);
+        EXPECT_EQ((reinterpret_cast<const uint8_t*>(t_fb.data()) - tb.data()) % 16u, 0u);
+        EXPECT_EQ((reinterpret_cast<const uint8_t*>(l_fb.data()) - lb.data()) % 16u, 0u);
+        for (size_t i = 0; i < 32; ++i) {
+            t_fb[i] = static_cast<std::byte>(0xC0 + i);
+            l_fb[i] = static_cast<std::byte>(0xC0 + i);
+        }
+        expect_wire_bit_exact(tb, lb, "aligned uninitialized append-fallback overwrite");
+    }
+
+    // 3. Buffer::from_view with arr_append_*, set_*, and erase (tombstoned/missing/live)
+    {
+        // Object view: arr_append_* fails with "Not an array" and MUST stay is_view() == true
+        Buffer src_obj;
+        src_obj.init_object();
+        src_obj.set_i64(0, "live", 7);
+        src_obj.set_i64(0, "dead", 9);
+        ASSERT_TRUE(src_obj.erase(0, "dead"));
+
+        Buffer v_obj = Buffer::from_view(src_obj.data(), src_obj.size());
+        EXPECT_TRUE(v_obj.is_view());
+        EXPECT_THROW(v_obj.arr_append_i64(0, 1), exception);
+        EXPECT_TRUE(v_obj.is_view());
+
+        // Erase on already-tombstoned key returns false and stays is_view() == true
+        EXPECT_FALSE(v_obj.erase(0, "dead"));
+        EXPECT_TRUE(v_obj.is_view());
+        EXPECT_FALSE(v_obj.erase(0, "missing"));
+        EXPECT_TRUE(v_obj.is_view());
+
+        // set_* on from_view materializes and matches BufferLegacy bit-for-bit
+        legacy::BufferLegacy l_obj(std::vector<uint8_t>(src_obj.data(), src_obj.data() + src_obj.size()));
+        v_obj.set_str(0, "added", "from_view_set");
+        l_obj.set_str(0, "added", "from_view_set");
+        EXPECT_FALSE(v_obj.is_view());
+        expect_wire_bit_exact(v_obj, l_obj, "from_view set_str materialization");
+
+        // Array view: valid arr_append_* materializes and matches BufferLegacy bit-for-bit
+        Buffer src_arr;
+        src_arr.init_array();
+        src_arr.arr_append_i64(0, 10);
+        src_arr.arr_append_str(0, "twenty");
+
+        Buffer v_arr = Buffer::from_view(src_arr.data(), src_arr.size());
+        legacy::BufferLegacy l_arr(std::vector<uint8_t>(src_arr.data(), src_arr.data() + src_arr.size()));
+        EXPECT_TRUE(v_arr.is_view());
+        v_arr.arr_append_i64(0, 30);
+        l_arr.arr_append_i64(0, 30);
+        EXPECT_FALSE(v_arr.is_view());
+        expect_wire_bit_exact(v_arr, l_arr, "from_view arr_append_i64 materialization");
+    }
+
+    // 4. Buffer::erase on Array root, corrupt key tag, and self-aliasing key (plus from_view non-materialization)
+    {
+        // (a) Erase on Array root -> false, no mutation
+        Buffer t_arr;
+        legacy::BufferLegacy l_arr;
+        t_arr.init_array();
+        l_arr.init_array();
+        t_arr.arr_append_i64(0, 42);
+        l_arr.arr_append_i64(0, 42);
+        EXPECT_FALSE(t_arr.erase(0, "k"));
+        EXPECT_FALSE(l_arr.erase(0, "k"));
+        expect_wire_bit_exact(t_arr, l_arr, "erase on array root");
+
+        Buffer v_arr = Buffer::from_view(t_arr.data(), t_arr.size());
+        EXPECT_FALSE(v_arr.erase(0, "k"));
+        EXPECT_TRUE(v_arr.is_view());
+
+        // (b) Erase with corrupt key tag -> false parity (and from_view stays view)
+        Buffer base_obj;
+        base_obj.init_object();
+        base_obj.set_i64(0, "badtag", 1);
+        std::vector<uint8_t> corrupt_tag_bytes(base_obj.data(), base_obj.data() + base_obj.size());
+        auto* p0 = reinterpret_cast<PackedNodeLayout*>(corrupt_tag_bytes.data());
+        p0->kv_ofs[0] = static_cast<uint32_t>(corrupt_tag_bytes.size() + 64u);
+        Buffer t_ct(corrupt_tag_bytes);
+        legacy::BufferLegacy l_ct(corrupt_tag_bytes);
+        EXPECT_FALSE(t_ct.erase(0, "badtag"));
+        EXPECT_FALSE(l_ct.erase(0, "badtag"));
+        Buffer v_ct = Buffer::from_view(corrupt_tag_bytes.data(), corrupt_tag_bytes.size());
+        EXPECT_FALSE(v_ct.erase(0, "badtag"));
+        EXPECT_TRUE(v_ct.is_view());
+
+        // (c) Self-aliasing key on erase (key string_view lives inside the Buffer itself!)
+        Buffer t_sa;
+        legacy::BufferLegacy l_sa;
+        t_sa.init_object();
+        l_sa.init_object();
+        t_sa.set_str(0, "key_holder", "victim_key");
+        l_sa.set_str(0, "key_holder", "victim_key");
+        t_sa.set_i64(0, "victim_key", 999);
+        l_sa.set_i64(0, "victim_key", 999);
+        const std::string_view t_alias_key = t_sa.get_str(0, "key_holder");
+        const std::string_view l_alias_key = l_sa.view().get_str(0, "key_holder");
+        EXPECT_TRUE(t_sa.erase(0, t_alias_key));
+        EXPECT_TRUE(l_sa.erase(0, l_alias_key));
+        EXPECT_FALSE(t_sa.erase(0, t_alias_key));
+        EXPECT_FALSE(l_sa.erase(0, l_alias_key));
+        expect_wire_bit_exact(t_sa, l_sa, "self-aliasing erase");
+    }
+
+    // 5. Promoted-median hash collision + status==1 capacity grow (7 colliding keys -> tight buffer -> 512B overwrite of median)
+    {
+        constexpr uint32_t kMedColHash = 0x5A5A1234u;
+        std::vector<std::string> ckeys;
+        for (int i = 0; i < 7; ++i) {
+            ckeys.push_back("medcol_" + std::to_string(i));
+        }
+        Buffer t_build;
+        legacy::BufferLegacy l_build;
+        t_build.init_object();
+        l_build.init_object();
+        for (int i = 0; i < 7; ++i) {
+            const HashedKey hk(ckeys[static_cast<size_t>(i)], kMedColHash);
+            t_build.set_i64(0, hk, 100 + i);
+            l_build.set_i64(0, hk, 100 + i);
+        }
+        expect_wire_bit_exact(t_build, l_build, "7 colliding keys before tight median overwrite");
+
+        // Re-construct tightly (m_data.size() == m_used_size) so split + 512B append forces capacity grow!
+        std::vector<uint8_t> tight(t_build.data(), t_build.data() + t_build.size());
+        Buffer tb(tight);
+        legacy::BufferLegacy lb(tight);
+        const std::string big512(512, 'M');
+        const HashedKey med_hk(ckeys[3], kMedColHash); // exact lexicographical median (index 3 of 0..6)
+        tb.set_str(0, med_hk, big512);
+        lb.set_str(0, med_hk, big512);
+        expect_wire_bit_exact(tb, lb, "promoted median collision + capacity grow 512B overwrite");
+        EXPECT_EQ(tb.get_str(0, med_hk), big512);
+        for (int i = 0; i < 7; ++i) {
+            if (i == 3) continue;
+            const HashedKey hk(ckeys[static_cast<size_t>(i)], kMedColHash);
+            EXPECT_EQ(tb.get_i64(0, hk), 100 + i);
+            EXPECT_EQ(lb.view().get_i64(0, hk), 100 + i);
+        }
+    }
+
+    // 6. Self-aliasing payload > 64 bytes (val_heap branch) + exception parity for -6, -7, -10, -11, -12
+    {
+        // (a) Self-aliasing > 64 bytes in both Object set_str/set_bytes and Array arr_append_str/arr_append_bytes
+        Buffer tb;
+        legacy::BufferLegacy lb;
+        tb.init_object();
+        lb.init_object();
+        std::string big_str(256, 'A');
+        for (size_t i = 0; i < big_str.size(); ++i) {
+            big_str[i] = static_cast<char>('a' + (i % 26));
+        }
+        tb.set_str(0, "src256", big_str);
+        lb.set_str(0, "src256", big_str);
+        const std::string_view t_s256 = tb.get_str(0, "src256");
+        const std::string_view l_s256 = lb.view().get_str(0, "src256");
+        tb.set_str(0, "dst256", t_s256);
+        lb.set_str(0, "dst256", l_s256);
+        expect_wire_bit_exact(tb, lb, "self-aliasing 256B set_str (val_heap)");
+
+        const size_t t_a = tb.set_arr(0, "arr256");
+        const size_t l_a = lb.set_arr(0, "arr256");
+        ASSERT_EQ(t_a, l_a);
+        const std::string_view t_s256_b = tb.get_str(0, "src256");
+        const std::string_view l_s256_b = lb.view().get_str(0, "src256");
+        tb.arr_append_str(t_a, t_s256_b);
+        lb.arr_append_str(l_a, l_s256_b);
+        expect_wire_bit_exact(tb, lb, "self-aliasing 256B arr_append_str (val_heap)");
+
+        // (b) Error -6 ("Corrupt B-tree parent link"): mismatched start_parent_ofs/start_i_in_parent via shim
+        {
+            std::vector<uint8_t> two_nodes(1024, 0);
+            const size_t used_two = 2 * config::node_size;
+            MutableNodeView p(reinterpret_cast<PackedNodeLayout*>(two_nodes.data()));
+            p.set_gen_type(1, Type::Object);
+            p.set_size_kc(0, 1);
+            p.set_child_offset(0, static_cast<uint32_t>(config::node_size));
+            MutableNodeView c(reinterpret_cast<PackedNodeLayout*>(two_nodes.data() + config::node_size));
+            c.set_gen_type(1, Type::Object);
+            c.set_size_kc(0, 7);
+            const auto r_parent = telos_shim::set_entry(
+                two_nodes.data(), two_nodes.size(), used_two, 0,
+                "k", 1u, static_cast<uint8_t>(Type::Int64), nullptr, 8, 1,
+                false, false, false, config::node_size, 0, /*wrong i_in_parent=*/1, 1);
+            EXPECT_FALSE(r_parent.ok);
+            EXPECT_EQ(r_parent.err, -6);
+        }
+
+        // Helper to build a 1-key object for corrupt value/key-tag exception parity tests
+        auto make_one_key_obj = [](std::string_view k, std::string_view val) {
+            Buffer b;
+            b.init_object();
+            b.set_str(0, k, val);
+            return std::vector<uint8_t>(b.data(), b.data() + b.size());
+        };
+
+        // (c) Error -7 ("Corrupted value in buffer"): String length claims 10000 bytes past EOF
+        {
+            auto raw = make_one_key_obj("k7", "hello");
+            const auto* p = reinterpret_cast<const PackedNodeLayout*>(raw.data());
+            const size_t vo = p->kv_ofs[0] + 1 + 3; // 1B tag + "k7\0"
+            ASSERT_EQ(raw[vo], static_cast<uint8_t>(Type::String));
+            const uint32_t huge_len = 10000u;
+            std::memcpy(raw.data() + vo + 1, &huge_len, 4);
+            Buffer tb7(raw);
+            legacy::BufferLegacy lb7(raw);
+            expect_exception_parity(
+                [&] { tb7.set_i64(0, "k7", 1); return 0; },
+                [&] { lb7.set_i64(0, "k7", 1); return 0; },
+                "error -7 Corrupted value in buffer");
+        }
+
+        // (d) Error -10 ("Corrupted key tag in buffer"): kv_ofs[0] points past used_size
+        {
+            auto raw = make_one_key_obj("k10", "hello");
+            auto* p = reinterpret_cast<PackedNodeLayout*>(raw.data());
+            p->kv_ofs[0] = static_cast<uint32_t>(raw.size() + 32u);
+            Buffer tb10(raw);
+            legacy::BufferLegacy lb10(raw);
+            expect_exception_parity(
+                [&] { tb10.set_i64(0, "k10", 1); return 0; },
+                [&] { lb10.set_i64(0, "k10", 1); return 0; },
+                "error -10 Corrupted key tag in buffer");
+        }
+
+        // (e) Error -11 ("Corrupted value offset in buffer"): truncate right before value tag byte
+        {
+            auto raw = make_one_key_obj("k11", "hello");
+            const auto* p = reinterpret_cast<const PackedNodeLayout*>(raw.data());
+            const size_t vo = p->kv_ofs[0] + 1 + 4; // 1B tag + "k11\0"
+            raw.resize(vo); // vo == used_size -> out of bounds!
+            Buffer tb11(raw);
+            legacy::BufferLegacy lb11(raw);
+            expect_exception_parity(
+                [&] { tb11.set_i64(0, "k11", 1); return 0; },
+                [&] { lb11.set_i64(0, "k11", 1); return 0; },
+                "error -11 Corrupted value offset in buffer");
+        }
+
+        // (f) Error -12 ("Corrupted value length in buffer"): String tag present, 4B length truncated to 2B
+        {
+            auto raw = make_one_key_obj("k12", "hello");
+            const auto* p = reinterpret_cast<const PackedNodeLayout*>(raw.data());
+            const size_t vo = p->kv_ofs[0] + 1 + 4; // 1B tag + "k12\0"
+            ASSERT_EQ(raw[vo], static_cast<uint8_t>(Type::String));
+            raw.resize(vo + 3); // only 1B tag + 2B of length (< 5B needed!)
+            Buffer tb12(raw);
+            legacy::BufferLegacy lb12(raw);
+            expect_exception_parity(
+                [&] { tb12.set_i64(0, "k12", 1); return 0; },
+                [&] { lb12.set_i64(0, "k12", 1); return 0; },
+                "error -12 Corrupted value length in buffer");
+        }
+    }
+}
+
 } // namespace

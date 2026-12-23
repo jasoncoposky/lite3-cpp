@@ -241,14 +241,15 @@ void Buffer::ensure_capacity(size_t required_bytes) {
 }
 
 static inline bool ptr_in_vector(const std::vector<uint8_t> &vec,
-                                 const void *p) noexcept {
-  if (p == nullptr || vec.empty()) {
+                                 const void *p, size_t len) noexcept {
+  if (p == nullptr || len == 0 || vec.data() == nullptr || vec.capacity() == 0) {
     return false;
   }
   const auto base_addr = reinterpret_cast<std::uintptr_t>(vec.data());
-  const auto end_addr = base_addr + vec.size();
+  const auto end_addr = base_addr + vec.capacity();
   const auto p_addr = reinterpret_cast<std::uintptr_t>(p);
-  return p_addr >= base_addr && p_addr < end_addr;
+  const auto p_end = (len <= UINTPTR_MAX - p_addr) ? (p_addr + len) : UINTPTR_MAX;
+  return p_addr < end_addr && p_end > base_addr;
 }
 #endif
 
@@ -319,7 +320,7 @@ static size_t legacy_set_impl_core(std::vector<uint8_t> &m_data,
   if (m_used_size < config::node_size || ofs > m_used_size - config::node_size) [[unlikely]] {
     throw exception("Invalid offset");
   }
-  if (!is_append && key.size() >= (1u << 30)) [[unlikely]] {
+  if (!is_append && key.size() >= (1u << 30) - 1u) [[unlikely]] {
     throw exception("Key size overflow");
   }
   if ((type == Type::String || type == Type::Bytes) && val_len > UINT32_MAX) [[unlikely]] {
@@ -839,7 +840,7 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
   if (m_used_size < config::node_size || ofs > m_used_size - config::node_size) [[unlikely]] {
     throw exception("Invalid offset");
   }
-  if (!is_append && key.size() >= (1u << 30)) [[unlikely]] {
+  if (!is_append && key.size() >= (1u << 30) - 1u) [[unlikely]] {
     throw exception("Key size overflow");
   }
   if ((type == Type::String || type == Type::Bytes) && val_len > UINT32_MAX) [[unlikely]] {
@@ -853,13 +854,13 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
   // Copy out any self-aliasing key or payload pointing inside m_data so
   // Telos's mut_slice<u8> and slice<u8> parameters never alias (noalias safe).
   std::string key_copy;
-  if (!is_append && !key.empty() && ptr_in_vector(m_data, key.data())) [[unlikely]] {
+  if (!is_append && !key.empty() && ptr_in_vector(m_data, key.data(), key.size())) [[unlikely]] {
     key_copy.assign(key.data(), key.size());
     key = key_copy;
   }
   uint8_t val_stack[64];
   std::vector<uint8_t> val_heap;
-  if (val_len > 0 && val_ptr != nullptr && ptr_in_vector(m_data, val_ptr)) [[unlikely]] {
+  if (val_len > 0 && val_ptr != nullptr && ptr_in_vector(m_data, val_ptr, val_len)) [[unlikely]] {
     if (val_len <= sizeof(val_stack)) {
       std::memcpy(val_stack, val_ptr, val_len);
       val_ptr = val_stack;
@@ -875,7 +876,7 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
   int64_t cur_parent_ofs = -1;
   int64_t cur_i_in_parent = 0;
   int32_t cur_depth = 0;
-  while (true) {
+  for (int iter = 0; iter < 64; ++iter) {
     const auto res = telos_shim::set_entry(
         m_data.data(), m_data.size(), m_used_size, ofs, key, key_hash,
         static_cast<uint8_t>(type), static_cast<const uint8_t *>(val_ptr),
@@ -907,6 +908,7 @@ size_t Buffer::set_impl(size_t ofs, const HashedKey &hk, size_t val_len,
     }
     throw exception("Buffer write error");
   }
+  throw exception("Buffer write error");
 #else
   return legacy_set_impl_core(m_data, m_ext_data, m_used_size, ofs, hk,
                               val_len, val_ptr, type_flags);
@@ -1325,7 +1327,7 @@ bool Buffer::erase(size_t ofs, const HashedKey &key) {
   }
   std::string_view key_sv = key.key;
   std::string key_copy;
-  if (!key_sv.empty() && ptr_in_vector(m_data, key_sv.data())) [[unlikely]] {
+  if (!key_sv.empty() && ptr_in_vector(m_data, key_sv.data(), key_sv.size())) [[unlikely]] {
     key_copy.assign(key_sv.data(), key_sv.size());
     key_sv = key_copy;
   }
@@ -1787,7 +1789,7 @@ size_t Buffer::arr_append_impl(size_t ofs, size_t val_len, const void *val_ptr,
 
   uint8_t val_stack[64];
   std::vector<uint8_t> val_heap;
-  if (val_len > 0 && val_ptr != nullptr && ptr_in_vector(m_data, val_ptr)) [[unlikely]] {
+  if (val_len > 0 && val_ptr != nullptr && ptr_in_vector(m_data, val_ptr, val_len)) [[unlikely]] {
     if (val_len <= sizeof(val_stack)) {
       std::memcpy(val_stack, val_ptr, val_len);
       val_ptr = val_stack;
@@ -1798,7 +1800,7 @@ size_t Buffer::arr_append_impl(size_t ofs, size_t val_len, const void *val_ptr,
     }
   }
 
-  while (true) {
+  for (int iter = 0; iter < 4; ++iter) {
     const auto res = telos_shim::arr_append_entry(
         m_data.data(), m_data.size(), m_used_size, ofs,
         static_cast<uint8_t>(type), static_cast<const uint8_t *>(val_ptr),
@@ -1817,6 +1819,7 @@ size_t Buffer::arr_append_impl(size_t ofs, size_t val_len, const void *val_ptr,
     }
     throw exception("Buffer write error");
   }
+  throw exception("Buffer write error");
 #else
   return legacy_arr_append_impl_core(m_data, m_ext_data, m_used_size, ofs,
                                      val_len, val_ptr, type);
