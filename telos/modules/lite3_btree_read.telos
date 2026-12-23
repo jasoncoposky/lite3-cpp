@@ -74,9 +74,13 @@
       (ret (i32 0))))
 
   ; Object B-tree lookup matching lite3cpp::lookup_noexcept_t<false>.
+  ; Intentional corruption-hardening beyond legacy lookup_noexcept_t on malformed wire buffers:
+  ;   1) Rejects non-zero reserved bits 3..5 in size_kc (kc_raw = size_kc & 0x3F > 7 -> Err(-2)).
+  ;   2) Validates node_type == Object (6) on every descended child node (depth > 0 -> Err(-2)),
+  ;      whereas legacy only checks entry root node_type. All valid lite3-cpp buffers satisfy both.
   ; Error codes:
   ;   -1 = not found (or invalid root / non-object root / erased tombstone)
-  ;   -2 = corrupt node/tag/offset (e.g., key_count > 7, OOB child/kv offset, corrupt key tag)
+  ;   -2 = corrupt node/tag/offset (e.g., key_count > 7, bad child node_type, OOB offset, corrupt key tag)
   ;   -4 = corrupt B-tree: max height exceeded (depth > tree_height_max = 9)
   (fn "fn:lite3_telos_find_key"
     (name "lite3_telos_find_key")
@@ -116,7 +120,7 @@
           (if (gt (var kc_raw) (u32 7))
             (then
               (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -2)))))
-          (let count i64 (cast i64 (call "nl::fn:node_key_count" (var buf) (var node_ofs))))
+          (let count i64 (cast i64 (var kc_raw)))
           (let i i64 (i64 0))
           (let scan_flag i64 (i64 1))
           (while (and (eq (var scan_flag) (i64 1)) (lt (var i) (var count)))
@@ -259,7 +263,7 @@
           (if (gt (var kc_raw) (u32 7))
             (then
               (ret (err (struct "Lite3TelosLookupHit") i32 (i32 -2)))))
-          (let count i64 (cast i64 (call "nl::fn:node_key_count" (var buf) (var node_ofs))))
+          (let count i64 (cast i64 (var kc_raw)))
           (let i i64 (i64 0))
           (let scan_flag i64 (i64 1))
           (while (and (eq (var scan_flag) (i64 1)) (lt (var i) (var count)))

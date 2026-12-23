@@ -129,6 +129,36 @@ void compare_array_index_all_ops(const BufferView& telos_view,
     expect_opt_eq(telos_view.arr_try_get_arr(ofs, idx), leg_view.arr_try_get_arr(ofs, idx), ctx + " arr");
 }
 
+template <typename FnTelos, typename FnLegacy>
+void expect_exception_parity(FnTelos&& fn_telos,
+                             FnLegacy&& fn_legacy,
+                             const std::string& ctx,
+                             bool require_throw = true) {
+    bool threw_t = false;
+    bool threw_l = false;
+    std::string msg_t;
+    std::string msg_l;
+    try {
+        (void)fn_telos();
+    } catch (const lite3cpp::exception& e) {
+        threw_t = true;
+        msg_t = e.what();
+    }
+    try {
+        (void)fn_legacy();
+    } catch (const lite3cpp::exception& e) {
+        threw_l = true;
+        msg_l = e.what();
+    }
+    EXPECT_EQ(threw_t, threw_l) << ctx << " (telos=" << msg_t << ", legacy=" << msg_l << ")";
+    if (require_throw) {
+        EXPECT_TRUE(threw_t) << ctx << " expected exception";
+    }
+    if (threw_t && threw_l) {
+        EXPECT_EQ(msg_t, msg_l) << ctx;
+    }
+}
+
 // ============================================================================
 // Wave 1 Differential Oracle
 // ============================================================================
@@ -295,16 +325,30 @@ TEST(TelosDifferentialOracle, Wave2AllValueTypesAndBitExactFloat64) {
     buf.arr_append_f64(nested_arr, custom_nan);
     buf.arr_append_str(nested_arr, nul_str);
     buf.arr_append_bytes(nested_arr, all_256);
+    const size_t arr_elem_obj = buf.arr_append_obj(nested_arr);
+    buf.set_i64(arr_elem_obj, "in_arr_obj", 314);
+    const size_t arr_elem_arr = buf.arr_append_arr(nested_arr);
+    buf.arr_append_i64(arr_elem_arr, 2718);
+
+    // Special object keys: present empty key "", embedded-NUL keys, and >=63-byte 2-byte varint key
+    const std::string nul_key_b("a\0b", 3);
+    const std::string nul_key_c("a\0c", 3);
+    const std::string long_key_80(80, 'k');
+    buf.set_str(0, "", "empty_key_val");
+    buf.set_i64(0, nul_key_b, 111);
+    buf.set_i64(0, nul_key_c, 222);
+    buf.set_str(0, long_key_80, "long_varint_key_val");
 
     const BufferView tv(buf.data(), buf.size());
     const legacy::BufferViewLegacy lv(buf.data(), buf.size());
 
-    const std::array<std::string_view, 25> keys = {
+    const std::vector<std::string_view> keys = {
         "k_null", "k_true", "k_false", "k_i0", "k_im1", "k_imin", "k_imax",
         "k_f_pzero", "k_f_nzero", "k_f_pi", "k_f_pinf", "k_f_ninf", "k_f_qnan", "k_f_cnan",
         "k_str_empty", "k_str_ascii", "k_str_utf8", "k_str_long", "k_str_nul",
         "k_bytes_empty", "k_bytes_256", "k_obj", "k_arr",
-        "missing_key", "",
+        "", nul_key_b, nul_key_c, long_key_80,
+        "missing_key",
     };
     for (std::string_view k : keys) {
         HashedKey hk(k);
@@ -320,6 +364,12 @@ TEST(TelosDifferentialOracle, Wave2AllValueTypesAndBitExactFloat64) {
             EXPECT_EQ(h1.val_type, h2.val_type) << k;
         }
     }
+
+    // Verify special key values directly
+    EXPECT_EQ(tv.try_get_str(0, ""), std::optional<std::string_view>{"empty_key_val"});
+    EXPECT_EQ(tv.try_get_i64(0, HashedKey(nul_key_b)), std::optional<int64_t>{111});
+    EXPECT_EQ(tv.try_get_i64(0, HashedKey(nul_key_c)), std::optional<int64_t>{222});
+    EXPECT_EQ(tv.try_get_str(0, HashedKey(long_key_80)), std::optional<std::string_view>{"long_varint_key_val"});
 
     // Explicitly verify -0.0 sign bit and custom NaN payload bit-exactness
     auto f_pz = tv.try_get_f64(0, "k_f_pzero");
@@ -338,27 +388,275 @@ TEST(TelosDifferentialOracle, Wave2AllValueTypesAndBitExactFloat64) {
     EXPECT_EQ(s_nul->size(), 11u);
     EXPECT_EQ(*s_nul, nul_str);
 
-    // Throwing getters parity
+    // Happy-path throwing getters parity (object + all 7 arr_get_* with bit-exact f64 & content-equal bytes)
     EXPECT_EQ(tv.get_bool(0, "k_true"), lv.get_bool(0, "k_true"));
+    EXPECT_EQ(tv.get_bool(0, "k_false"), lv.get_bool(0, "k_false"));
     EXPECT_EQ(tv.get_i64(0, "k_imin"), lv.get_i64(0, "k_imin"));
     EXPECT_EQ(tv.get_i64(0, "missing_key"), lv.get_i64(0, "missing_key"));
+    EXPECT_EQ(tv.get_i64(0, "missing_key"), 0);
+    for (std::string_view fk : {"k_f_pzero", "k_f_nzero", "k_f_pi", "k_f_pinf", "k_f_ninf", "k_f_qnan", "k_f_cnan"}) {
+        const double vt = tv.get_f64(0, HashedKey(fk));
+        const double vl = lv.get_f64(0, HashedKey(fk));
+        EXPECT_EQ(std::memcmp(&vt, &vl, sizeof(double)), 0) << "get_f64:" << fk;
+    }
     EXPECT_EQ(tv.get_str(0, "k_str_utf8"), lv.get_str(0, "k_str_utf8"));
     EXPECT_EQ(tv.get_str(0, "missing_key"), lv.get_str(0, "missing_key"));
-    EXPECT_EQ(tv.get_bytes(0, "k_bytes_256").size(), lv.get_bytes(0, "k_bytes_256").size());
-    EXPECT_EQ(tv.get_bytes(0, "missing_key").size(), lv.get_bytes(0, "missing_key").size());
+    EXPECT_EQ(tv.get_str(0, "missing_key"), "");
+    {
+        const auto bt = tv.get_bytes(0, "k_bytes_256");
+        const auto bl = lv.get_bytes(0, "k_bytes_256");
+        ASSERT_EQ(bt.size(), bl.size());
+        ASSERT_EQ(bt.size(), 256u);
+        EXPECT_EQ(std::memcmp(bt.data(), bl.data(), bt.size()), 0);
+        EXPECT_TRUE(tv.get_bytes(0, "missing_key").empty());
+        EXPECT_TRUE(lv.get_bytes(0, "missing_key").empty());
+    }
     EXPECT_EQ(tv.get_obj(0, "k_obj"), lv.get_obj(0, "k_obj"));
     EXPECT_EQ(tv.get_arr(0, "k_arr"), lv.get_arr(0, "k_arr"));
 
+    // All 7 arr_get_* happy-path parity
+    EXPECT_EQ(tv.arr_get_bool(nested_arr, 1), lv.arr_get_bool(nested_arr, 1));
+    EXPECT_EQ(tv.arr_get_bool(nested_arr, 2), lv.arr_get_bool(nested_arr, 2));
+    EXPECT_EQ(tv.arr_get_i64(nested_arr, 3), lv.arr_get_i64(nested_arr, 3));
+    {
+        const double f4_t = tv.arr_get_f64(nested_arr, 4);
+        const double f4_l = lv.arr_get_f64(nested_arr, 4);
+        EXPECT_EQ(std::memcmp(&f4_t, &f4_l, sizeof(double)), 0);
+        EXPECT_EQ(std::bit_cast<uint64_t>(f4_t), 0x8000000000000000ULL);
+        const double f5_t = tv.arr_get_f64(nested_arr, 5);
+        const double f5_l = lv.arr_get_f64(nested_arr, 5);
+        EXPECT_EQ(std::memcmp(&f5_t, &f5_l, sizeof(double)), 0);
+        EXPECT_EQ(std::bit_cast<uint64_t>(f5_t), 0x7FF8000012345678ULL);
+    }
+    EXPECT_EQ(tv.arr_get_str(nested_arr, 6), lv.arr_get_str(nested_arr, 6));
+    {
+        const auto bt = tv.arr_get_bytes(nested_arr, 7);
+        const auto bl = lv.arr_get_bytes(nested_arr, 7);
+        ASSERT_EQ(bt.size(), bl.size());
+        ASSERT_EQ(bt.size(), 256u);
+        EXPECT_EQ(std::memcmp(bt.data(), bl.data(), bt.size()), 0);
+    }
+    EXPECT_EQ(tv.arr_get_obj(nested_arr, 8), lv.arr_get_obj(nested_arr, 8));
+    EXPECT_EQ(tv.arr_get_arr(nested_arr, 9), lv.arr_get_arr(nested_arr, 9));
+
     // Array elements + OOB parity
     EXPECT_EQ(tv.arr_size(nested_arr), lv.arr_size(nested_arr));
-    EXPECT_EQ(tv.arr_size(nested_arr), 8u);
+    EXPECT_EQ(tv.arr_size(nested_arr), 10u);
     EXPECT_EQ(tv.arr_size(0), lv.arr_size(0));
     EXPECT_EQ(tv.arr_size(0), 0u);
-    for (uint32_t i = 0; i <= 9u; ++i) {
+    for (uint32_t i = 0; i <= 11u; ++i) {
         EXPECT_EQ(tv.arr_get_type(nested_arr, i), lv.arr_get_type(nested_arr, i));
         compare_array_index_all_ops(tv, lv, nested_arr, i, "arr[" + std::to_string(i) + "]");
     }
     compare_array_index_all_ops(tv, lv, nested_arr, std::numeric_limits<uint32_t>::max(), "arr[UINT32_MAX]");
+}
+
+// ============================================================================
+// Wave 2 Differential Oracle: Throwing Getters & Exact Exception Message Parity
+// ============================================================================
+
+TEST(TelosDifferentialOracle, Wave2ThrowingGettersAndExceptionMessageParity) {
+    Buffer buf(4096);
+    buf.init_object();
+    buf.set_bool(0, "b", true);
+    buf.set_i64(0, "i", 42);
+    buf.set_f64(0, "f", 1.5);
+    buf.set_str(0, "s", "hello");
+    const std::array<std::byte, 4> bytes = {
+        std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+    buf.set_bytes(0, "bin", bytes);
+    const size_t obj_ofs = buf.set_obj(0, "o");
+    buf.set_i64(obj_ofs, "x", 1);
+    const size_t arr_ofs = buf.set_arr(0, "a");
+    buf.arr_append_bool(arr_ofs, true);
+    buf.arr_append_i64(arr_ofs, 7);
+    buf.arr_append_f64(arr_ofs, 2.5);
+    buf.arr_append_str(arr_ofs, "elem");
+    buf.arr_append_bytes(arr_ofs, bytes);
+    (void)buf.arr_append_obj(arr_ofs);
+    (void)buf.arr_append_arr(arr_ofs);
+
+    const BufferView tv(buf.data(), buf.size());
+    const legacy::BufferViewLegacy lv(buf.data(), buf.size());
+
+    // 1. Missing keys: throwing methods throw identical exception::what(); non-throwing defaults match
+    expect_exception_parity([&] { return tv.get_bool(0, "nope"); },
+                            [&] { return lv.get_bool(0, "nope"); }, "missing get_bool");
+    expect_exception_parity([&] { return tv.get_f64(0, "nope"); },
+                            [&] { return lv.get_f64(0, "nope"); }, "missing get_f64");
+    expect_exception_parity([&] { return tv.get_obj(0, "nope"); },
+                            [&] { return lv.get_obj(0, "nope"); }, "missing get_obj");
+    expect_exception_parity([&] { return tv.get_arr(0, "nope"); },
+                            [&] { return lv.get_arr(0, "nope"); }, "missing get_arr");
+    EXPECT_EQ(tv.get_i64(0, "nope"), 0);
+    EXPECT_EQ(lv.get_i64(0, "nope"), 0);
+    EXPECT_EQ(tv.get_str(0, "nope"), "");
+    EXPECT_EQ(lv.get_str(0, "nope"), "");
+    EXPECT_TRUE(tv.get_bytes(0, "nope").empty());
+    EXPECT_TRUE(lv.get_bytes(0, "nope").empty());
+
+    // 2. Type mismatches on object getters
+    expect_exception_parity([&] { return tv.get_bool(0, "i"); },
+                            [&] { return lv.get_bool(0, "i"); }, "mismatch get_bool");
+    expect_exception_parity([&] { return tv.get_i64(0, "s"); },
+                            [&] { return lv.get_i64(0, "s"); }, "mismatch get_i64");
+    expect_exception_parity([&] { return tv.get_f64(0, "i"); },
+                            [&] { return lv.get_f64(0, "i"); }, "mismatch get_f64");
+    expect_exception_parity([&] { return tv.get_obj(0, "a"); },
+                            [&] { return lv.get_obj(0, "a"); }, "mismatch get_obj");
+    expect_exception_parity([&] { return tv.get_arr(0, "o"); },
+                            [&] { return lv.get_arr(0, "o"); }, "mismatch get_arr");
+    EXPECT_EQ(tv.get_str(0, "i"), "");
+    EXPECT_EQ(lv.get_str(0, "i"), "");
+    EXPECT_TRUE(tv.get_bytes(0, "s").empty());
+    EXPECT_TRUE(lv.get_bytes(0, "s").empty());
+
+    // 3. Type mismatches & OOB indices on all 7 arr_get_*
+    expect_exception_parity([&] { return tv.arr_get_bool(arr_ofs, 1); },
+                            [&] { return lv.arr_get_bool(arr_ofs, 1); }, "mismatch arr_get_bool");
+    expect_exception_parity([&] { return tv.arr_get_i64(arr_ofs, 0); },
+                            [&] { return lv.arr_get_i64(arr_ofs, 0); }, "mismatch arr_get_i64");
+    expect_exception_parity([&] { return tv.arr_get_f64(arr_ofs, 1); },
+                            [&] { return lv.arr_get_f64(arr_ofs, 1); }, "mismatch arr_get_f64");
+    expect_exception_parity([&] { return tv.arr_get_str(arr_ofs, 1); },
+                            [&] { return lv.arr_get_str(arr_ofs, 1); }, "mismatch arr_get_str");
+    expect_exception_parity([&] { return tv.arr_get_bytes(arr_ofs, 3); },
+                            [&] { return lv.arr_get_bytes(arr_ofs, 3); }, "mismatch arr_get_bytes");
+    expect_exception_parity([&] { return tv.arr_get_obj(arr_ofs, 6); },
+                            [&] { return lv.arr_get_obj(arr_ofs, 6); }, "mismatch arr_get_obj");
+    expect_exception_parity([&] { return tv.arr_get_arr(arr_ofs, 5); },
+                            [&] { return lv.arr_get_arr(arr_ofs, 5); }, "mismatch arr_get_arr");
+
+    for (uint32_t oob_idx : {7u, std::numeric_limits<uint32_t>::max()}) {
+        expect_exception_parity([&] { return tv.arr_get_bool(arr_ofs, oob_idx); },
+                                [&] { return lv.arr_get_bool(arr_ofs, oob_idx); }, "oob arr_get_bool");
+        expect_exception_parity([&] { return tv.arr_get_i64(arr_ofs, oob_idx); },
+                                [&] { return lv.arr_get_i64(arr_ofs, oob_idx); }, "oob arr_get_i64");
+        expect_exception_parity([&] { return tv.arr_get_f64(arr_ofs, oob_idx); },
+                                [&] { return lv.arr_get_f64(arr_ofs, oob_idx); }, "oob arr_get_f64");
+        expect_exception_parity([&] { return tv.arr_get_str(arr_ofs, oob_idx); },
+                                [&] { return lv.arr_get_str(arr_ofs, oob_idx); }, "oob arr_get_str");
+        expect_exception_parity([&] { return tv.arr_get_bytes(arr_ofs, oob_idx); },
+                                [&] { return lv.arr_get_bytes(arr_ofs, oob_idx); }, "oob arr_get_bytes");
+        expect_exception_parity([&] { return tv.arr_get_obj(arr_ofs, oob_idx); },
+                                [&] { return lv.arr_get_obj(arr_ofs, oob_idx); }, "oob arr_get_obj");
+        expect_exception_parity([&] { return tv.arr_get_arr(arr_ofs, oob_idx); },
+                                [&] { return lv.arr_get_arr(arr_ofs, oob_idx); }, "oob arr_get_arr");
+    }
+
+    // 4. Truncated/corrupt payloads for every value type (exact exception::what() parity)
+    auto make_truncated_obj = [](auto setter) {
+        Buffer b(512);
+        b.init_object();
+        setter(b);
+        return b;
+    };
+    {
+        auto b = make_truncated_obj([](Buffer& x) { x.set_bool(0, "k", true); });
+        const BufferView tt(b.data(), b.size() - 1);
+        const legacy::BufferViewLegacy ll(b.data(), b.size() - 1);
+        expect_exception_parity([&] { return tt.get_bool(0, "k"); },
+                                [&] { return ll.get_bool(0, "k"); }, "trunc obj bool");
+    }
+    {
+        auto b = make_truncated_obj([](Buffer& x) { x.set_i64(0, "k", 123); });
+        const BufferView tt(b.data(), b.size() - 1);
+        const legacy::BufferViewLegacy ll(b.data(), b.size() - 1);
+        expect_exception_parity([&] { return tt.get_i64(0, "k"); },
+                                [&] { return ll.get_i64(0, "k"); }, "trunc obj i64");
+    }
+    {
+        auto b = make_truncated_obj([](Buffer& x) { x.set_f64(0, "k", 3.5); });
+        const BufferView tt(b.data(), b.size() - 1);
+        const legacy::BufferViewLegacy ll(b.data(), b.size() - 1);
+        expect_exception_parity([&] { return tt.get_f64(0, "k"); },
+                                [&] { return ll.get_f64(0, "k"); }, "trunc obj f64");
+    }
+    {
+        auto b = make_truncated_obj([](Buffer& x) { x.set_str(0, "k", "abcdef"); });
+        // Trim payload (past NUL + 2 chars so sz > rem - 4)
+        const BufferView tt(b.data(), b.size() - 3);
+        const legacy::BufferViewLegacy ll(b.data(), b.size() - 3);
+        expect_exception_parity([&] { return tt.get_str(0, "k"); },
+                                [&] { return ll.get_str(0, "k"); }, "trunc obj str");
+    }
+    {
+        auto b = make_truncated_obj([&](Buffer& x) { x.set_bytes(0, "k", bytes); });
+        const BufferView tt(b.data(), b.size() - 1);
+        const legacy::BufferViewLegacy ll(b.data(), b.size() - 1);
+        expect_exception_parity([&] { return tt.get_bytes(0, "k"); },
+                                [&] { return ll.get_bytes(0, "k"); }, "trunc obj bytes");
+    }
+    {
+        auto b = make_truncated_obj([](Buffer& x) { (void)x.set_obj(0, "k"); });
+        const BufferView tt(b.data(), b.size() - 1);
+        const legacy::BufferViewLegacy ll(b.data(), b.size() - 1);
+        expect_exception_parity([&] { return tt.get_obj(0, "k"); },
+                                [&] { return ll.get_obj(0, "k"); }, "trunc obj nested obj");
+    }
+    {
+        auto b = make_truncated_obj([](Buffer& x) { (void)x.set_arr(0, "k"); });
+        const BufferView tt(b.data(), b.size() - 1);
+        const legacy::BufferViewLegacy ll(b.data(), b.size() - 1);
+        expect_exception_parity([&] { return tt.get_arr(0, "k"); },
+                                [&] { return ll.get_arr(0, "k"); }, "trunc obj nested arr");
+    }
+
+    auto make_truncated_arr = [](auto appender) {
+        Buffer b(512);
+        b.init_array();
+        appender(b);
+        return b;
+    };
+    {
+        auto b = make_truncated_arr([](Buffer& x) { x.arr_append_bool(0, true); });
+        const BufferView tt(b.data(), b.size() - 1);
+        const legacy::BufferViewLegacy ll(b.data(), b.size() - 1);
+        expect_exception_parity([&] { return tt.arr_get_bool(0, 0); },
+                                [&] { return ll.arr_get_bool(0, 0); }, "trunc arr bool");
+    }
+    {
+        auto b = make_truncated_arr([](Buffer& x) { x.arr_append_i64(0, 123); });
+        const BufferView tt(b.data(), b.size() - 1);
+        const legacy::BufferViewLegacy ll(b.data(), b.size() - 1);
+        expect_exception_parity([&] { return tt.arr_get_i64(0, 0); },
+                                [&] { return ll.arr_get_i64(0, 0); }, "trunc arr i64");
+    }
+    {
+        auto b = make_truncated_arr([](Buffer& x) { x.arr_append_f64(0, 3.5); });
+        const BufferView tt(b.data(), b.size() - 1);
+        const legacy::BufferViewLegacy ll(b.data(), b.size() - 1);
+        expect_exception_parity([&] { return tt.arr_get_f64(0, 0); },
+                                [&] { return ll.arr_get_f64(0, 0); }, "trunc arr f64");
+    }
+    {
+        auto b = make_truncated_arr([](Buffer& x) { x.arr_append_str(0, "abcdef"); });
+        const BufferView tt(b.data(), b.size() - 3);
+        const legacy::BufferViewLegacy ll(b.data(), b.size() - 3);
+        expect_exception_parity([&] { return tt.arr_get_str(0, 0); },
+                                [&] { return ll.arr_get_str(0, 0); }, "trunc arr str");
+    }
+    {
+        auto b = make_truncated_arr([&](Buffer& x) { x.arr_append_bytes(0, bytes); });
+        const BufferView tt(b.data(), b.size() - 1);
+        const legacy::BufferViewLegacy ll(b.data(), b.size() - 1);
+        expect_exception_parity([&] { return tt.arr_get_bytes(0, 0); },
+                                [&] { return ll.arr_get_bytes(0, 0); }, "trunc arr bytes");
+    }
+    {
+        auto b = make_truncated_arr([](Buffer& x) { (void)x.arr_append_obj(0); });
+        const BufferView tt(b.data(), b.size() - 1);
+        const legacy::BufferViewLegacy ll(b.data(), b.size() - 1);
+        expect_exception_parity([&] { return tt.arr_get_obj(0, 0); },
+                                [&] { return ll.arr_get_obj(0, 0); }, "trunc arr nested obj");
+    }
+    {
+        auto b = make_truncated_arr([](Buffer& x) { (void)x.arr_append_arr(0); });
+        const BufferView tt(b.data(), b.size() - 1);
+        const legacy::BufferViewLegacy ll(b.data(), b.size() - 1);
+        expect_exception_parity([&] { return tt.arr_get_arr(0, 0); },
+                                [&] { return ll.arr_get_arr(0, 0); }, "trunc arr nested arr");
+    }
 }
 
 // ============================================================================
@@ -592,6 +890,13 @@ TEST(TelosDifferentialOracle, Wave2AdversarialTruncationSweepEveryPrefix) {
 // ============================================================================
 
 TEST(TelosDifferentialOracle, Wave2AdversarialCorruptionSafeRejection) {
+    // Note on intentional corruption-hardening deviations vs. legacy lookup_noexcept_t
+    // on malformed wire buffers (all valid lite3-cpp buffers satisfy both invariants):
+    //   1) Telos rejects non-zero reserved bits 3..5 in size_kc (kc_raw = size_kc & 0x3F > 7 -> Err(-2)),
+    //      whereas legacy masks size_kc & 0x07.
+    //   2) Telos validates node_type on every descended internal child node (depth > 0 -> Err(-2)),
+    //      whereas legacy only validates entry root node_type.
+
     // 1. Mutated key_count > 7 (bits 3..5 of size_kc set, e.g., 0x0F = 15)
     {
         Buffer buf(512);
@@ -620,6 +925,32 @@ TEST(TelosDifferentialOracle, Wave2AdversarialCorruptionSafeRejection) {
         const auto hit = telos_shim::find_arr(raw.data(), raw.size(), 0, 0);
         EXPECT_FALSE(hit.ok);
         EXPECT_EQ(hit.err, -2);
+    }
+
+    // 1b. Corrupted internal child node with wrong node_type (depth > 0 -> Err(-2))
+    for (Type root_ty : {Type::Object, Type::Array}) {
+        std::vector<uint8_t> bad_child(2 * config::node_size, 0);
+        MutableNodeView n0(reinterpret_cast<PackedNodeLayout*>(bad_child.data()));
+        n0.set_gen_type(1, root_ty);
+        n0.set_key_count(0);
+        n0.set_child_offset(0, static_cast<uint32_t>(config::node_size));
+
+        MutableNodeView n1(reinterpret_cast<PackedNodeLayout*>(bad_child.data() + config::node_size));
+        n1.set_gen_type(1, (root_ty == Type::Object) ? Type::Array : Type::Object); // wrong child type!
+        n1.set_key_count(0);
+
+        const BufferView tv(bad_child.data(), bad_child.size());
+        if (root_ty == Type::Object) {
+            const auto hit = telos_shim::find_key(bad_child.data(), bad_child.size(), 0, "k", utils::djb2_hash("k"));
+            EXPECT_FALSE(hit.ok);
+            EXPECT_EQ(hit.err, -2);
+            EXPECT_EQ(tv.get_type_noexcept(0, "k"), Type::Invalid);
+        } else {
+            const auto hit = telos_shim::find_arr(bad_child.data(), bad_child.size(), 0, 0);
+            EXPECT_FALSE(hit.ok);
+            EXPECT_EQ(hit.err, -2);
+            EXPECT_FALSE(tv.arr_try_get_i64(0, 0).has_value());
+        }
     }
 
     // 2. Cyclic child_ofs pointing back to root_ofs (proves depth < 10 termination & Err(-4))
