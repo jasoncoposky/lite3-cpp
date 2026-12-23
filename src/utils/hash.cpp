@@ -1,6 +1,22 @@
 #include "utils/hash.hpp"
+#ifdef LITE3CPP_USE_TELOS
+#include "lite3_telos_shim.hpp"
+#endif
 
 namespace lite3cpp {
+
+namespace detail {
+
+uint32_t djb2_hash_runtime(std::string_view key) noexcept {
+#ifdef LITE3CPP_USE_TELOS
+  return telos_shim::djb2_hash(key);
+#else
+  return legacy::djb2_hash(key);
+#endif
+}
+
+} // namespace detail
+
 namespace {
 
 using namespace lite3cpp::literals;

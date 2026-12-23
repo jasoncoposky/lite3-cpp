@@ -6,10 +6,6 @@
 #include <string_view>
 #include <type_traits>
 
-#ifdef LITE3CPP_USE_TELOS
-#include "../lite3_telos_shim.hpp"
-#endif
-
 namespace lite3cpp {
 namespace legacy {
 
@@ -24,14 +20,18 @@ constexpr uint32_t djb2_hash(std::string_view key) noexcept {
 
 } // namespace legacy
 
+namespace detail {
+
+uint32_t djb2_hash_runtime(std::string_view key) noexcept;
+
+} // namespace detail
+
 namespace utils {
 
 constexpr uint32_t djb2_hash(std::string_view key) noexcept {
-#ifdef LITE3CPP_USE_TELOS
   if (!std::is_constant_evaluated()) {
-    return telos_shim::djb2_hash(key);
+    return detail::djb2_hash_runtime(key);
   }
-#endif
   return legacy::djb2_hash(key);
 }
 

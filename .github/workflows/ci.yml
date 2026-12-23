@@ -31,7 +31,8 @@ jobs:
         run: |
           cmake -S lib/lite3-cpp -B lib/lite3-cpp/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DLITE3CPP_BUILD_TESTS=ON
+            -DLITE3CPP_BUILD_TESTS=ON \
+            -DLITE3CPP_USE_TELOS=OFF
           cmake --build lib/lite3-cpp/build -j$(nproc)
 
       - name: Run CTest
@@ -62,6 +63,7 @@ jobs:
           cmake -S lib/lite3-cpp -B lib/lite3-cpp/build-asan -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DLITE3CPP_BUILD_TESTS=ON \
+            -DLITE3CPP_USE_TELOS=OFF \
             -DLITE3CPP_ENABLE_SANITIZERS=ON
           cmake --build lib/lite3-cpp/build-asan -j$(nproc)
           ctest --test-dir lib/lite3-cpp/build-asan --output-on-failure
@@ -87,6 +89,7 @@ jobs:
         run: |
           cmake -S lib/lite3-cpp -B lib/lite3-cpp/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DLITE3CPP_USE_TELOS=OFF \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
           run-clang-tidy -p lib/lite3-cpp/build -j $(nproc) -quiet \
             -extra-arg=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/13 \

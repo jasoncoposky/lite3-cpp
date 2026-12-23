@@ -11,7 +11,8 @@ option(LITE3CPP_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehavior
 option(LITE3CPP_BUILD_TESTS "Build lite3-cpp tests, examples, and benchmarks" OFF)
 option(LITE3CPP_BUILD_COMPARE_BENCHMARK "Build head-to-head comparison benchmark (lite3 C, FlexBuffers, yyjson)" OFF)
 option(LITE3CPP_DISABLE_OBSERVABILITY "Disable observability features for performance" ON)
-option(LITE3CPP_USE_TELOS "Link verified Telos static library (Waves 1-4)" ON)
+set(LITE3CPP_USE_TELOS "AUTO" CACHE STRING "Link verified Telos static library (AUTO|ON|OFF)")
+set_property(CACHE LITE3CPP_USE_TELOS PROPERTY STRINGS AUTO ON OFF)
 
 add_library(lite3-cpp STATIC
     src/buffer.cpp
@@ -38,7 +39,11 @@ if(LITE3CPP_DISABLE_OBSERVABILITY)
     target_compile_definitions(lite3-cpp PUBLIC LITE3CPP_DISABLE_OBSERVABILITY)
 endif()
 
-if(LITE3CPP_USE_TELOS)
+string(TOUPPER "${LITE3CPP_USE_TELOS}" _lite3_telos_mode)
+set(_lite3_enable_telos FALSE)
+if(_lite3_telos_mode STREQUAL "OFF" OR _lite3_telos_mode STREQUAL "FALSE" OR _lite3_telos_mode STREQUAL "0" OR _lite3_telos_mode STREQUAL "NO")
+    set(_lite3_enable_telos FALSE)
+elseif(_lite3_telos_mode STREQUAL "ON" OR _lite3_telos_mode STREQUAL "TRUE" OR _lite3_telos_mode STREQUAL "1" OR _lite3_telos_mode STREQUAL "YES" OR _lite3_telos_mode STREQUAL "AUTO")
     if(DEFINED ENV{TELOS_ROOT} AND NOT "$ENV{TELOS_ROOT}" STREQUAL "")
         set(_default_telos_root "$ENV{TELOS_ROOT}")
     else()
@@ -47,18 +52,46 @@ if(LITE3CPP_USE_TELOS)
     set(TELOS_ROOT "${_default_telos_root}" CACHE PATH
         "Path to project_telos repository containing cmake/TelosMacros.cmake")
     set(_lite3_telos_macros "${TELOS_ROOT}/cmake/TelosMacros.cmake")
-    if(NOT EXISTS "${_lite3_telos_macros}")
-        message(FATAL_ERROR
-            "LITE3CPP_USE_TELOS=ON requires TelosMacros.cmake, but '${_lite3_telos_macros}' was not found. "
-            "Set -DTELOS_ROOT=<path_to_project_telos> or disable with -DLITE3CPP_USE_TELOS=OFF.")
+    set(_lite3_telos_bin_found FALSE)
+    if(DEFINED TELOS_BIN AND EXISTS "${TELOS_BIN}" AND NOT IS_DIRECTORY "${TELOS_BIN}")
+        set(_lite3_telos_bin_found TRUE)
+    elseif(EXISTS "${TELOS_ROOT}/build/telos" AND NOT IS_DIRECTORY "${TELOS_ROOT}/build/telos")
+        set(_lite3_telos_bin_found TRUE)
+    else()
+        find_program(_lite3_telos_in_path NAMES telos)
+        if(_lite3_telos_in_path)
+            set(_lite3_telos_bin_found TRUE)
+        endif()
+        unset(_lite3_telos_in_path CACHE)
     endif()
+    if(_lite3_telos_mode STREQUAL "AUTO")
+        if(EXISTS "${_lite3_telos_macros}" AND _lite3_telos_bin_found)
+            set(_lite3_enable_telos TRUE)
+            message(STATUS "lite3-cpp: LITE3CPP_USE_TELOS=AUTO enabled verified Telos Waves 1-4 core (${TELOS_ROOT})")
+        else()
+            set(_lite3_enable_telos FALSE)
+            message(STATUS "lite3-cpp: LITE3CPP_USE_TELOS=AUTO could not find TelosMacros.cmake + telos binary; using C++ legacy fallback")
+        endif()
+    else()
+        if(NOT EXISTS "${_lite3_telos_macros}")
+            message(FATAL_ERROR
+                "LITE3CPP_USE_TELOS=ON requires TelosMacros.cmake, but '${_lite3_telos_macros}' was not found. "
+                "Set -DTELOS_ROOT=<path_to_project_telos> or disable with -DLITE3CPP_USE_TELOS=OFF.")
+        endif()
+        set(_lite3_enable_telos TRUE)
+    endif()
+else()
+    message(FATAL_ERROR "Invalid LITE3CPP_USE_TELOS='${LITE3CPP_USE_TELOS}'; expected AUTO, ON, or OFF.")
+endif()
+
+if(_lite3_enable_telos)
     include("${_lite3_telos_macros}")
     telos_add_library(lite3_telos
         WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}/telos"
         OPT O2
     )
-    target_link_libraries(lite3-cpp PUBLIC lite3_telos)
-    target_compile_definitions(lite3-cpp PUBLIC LITE3CPP_USE_TELOS=1)
+    target_link_libraries(lite3-cpp PRIVATE lite3_telos)
+    target_compile_definitions(lite3-cpp PRIVATE LITE3CPP_USE_TELOS=1)
 endif()
 
 if(NOT MSVC)
@@ -88,13 +121,18 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR LITE3CPP_BUILD_TESTS)
         test/test_telos_wave1_parity.cpp
     )
     target_link_libraries(lite3-cpp_test PRIVATE lite3-cpp gtest_main)
+    if(_lite3_enable_telos)
+        target_link_libraries(lite3-cpp_test PRIVATE lite3_telos)
+        target_compile_definitions(lite3-cpp_test PRIVATE LITE3CPP_USE_TELOS=1)
+    endif()
     add_test(NAME lite3-cpp_test COMMAND lite3-cpp_test)
 
-    if(LITE3CPP_USE_TELOS)
+    if(_lite3_enable_telos)
         add_executable(test_telos_differential
             test/test_telos_differential.cpp
         )
-        target_link_libraries(test_telos_differential PRIVATE lite3-cpp gtest_main)
+        target_link_libraries(test_telos_differential PRIVATE lite3-cpp lite3_telos gtest_main)
+        target_compile_definitions(test_telos_differential PRIVATE LITE3CPP_USE_TELOS=1)
         add_test(NAME test_telos_differential COMMAND test_telos_differential)
     endif()
 

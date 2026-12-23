@@ -15,6 +15,8 @@ High-performance applications can disable the observability subsystem at compile
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
+| `LITE3CPP_USE_TELOS` | `AUTO` | Link the Z3-verified Telos Waves 1–4 static core (`telos/`). `AUTO` enables Telos when `TELOS_ROOT/cmake/TelosMacros.cmake` and the `telos` binary are available (falling back to C++ otherwise); `ON` requires Telos; `OFF` builds pure C++. |
+| `TELOS_ROOT` | `../../project_telos` | Path to `project_telos` containing `cmake/TelosMacros.cmake` (also respects `$ENV{TELOS_ROOT}`). |
 | `LITE3CPP_DISABLE_OBSERVABILITY` | `ON` | If `ON`, all logging/metrics calls are no-ops. Set to `OFF` to enable. |
 | `LITE3CPP_BUILD_COMPARE_BENCHMARK` | `OFF` | Build the optional 6-library head-to-head comparison benchmark (`benchmark/compare_benchmark.cpp`). |
 
