@@ -11,6 +11,7 @@ option(LITE3CPP_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehavior
 option(LITE3CPP_BUILD_TESTS "Build lite3-cpp tests, examples, and benchmarks" OFF)
 option(LITE3CPP_BUILD_COMPARE_BENCHMARK "Build head-to-head comparison benchmark (lite3 C, FlexBuffers, yyjson)" OFF)
 option(LITE3CPP_DISABLE_OBSERVABILITY "Disable observability features for performance" ON)
+option(LITE3CPP_USE_TELOS "Link verified Telos Wave 1-2 static library" ON)
 
 add_library(lite3-cpp STATIC
     src/buffer.cpp
@@ -35,6 +36,24 @@ target_include_directories(lite3-cpp PUBLIC
 
 if(LITE3CPP_DISABLE_OBSERVABILITY)
     target_compile_definitions(lite3-cpp PUBLIC LITE3CPP_DISABLE_OBSERVABILITY)
+endif()
+
+if(LITE3CPP_USE_TELOS)
+    set(TELOS_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../project_telos" CACHE PATH
+        "Path to project_telos repository containing cmake/TelosMacros.cmake")
+    set(_lite3_telos_macros "${TELOS_ROOT}/cmake/TelosMacros.cmake")
+    if(NOT EXISTS "${_lite3_telos_macros}")
+        message(FATAL_ERROR
+            "LITE3CPP_USE_TELOS=ON requires TelosMacros.cmake, but '${_lite3_telos_macros}' was not found. "
+            "Set -DTELOS_ROOT=<path_to_project_telos> or disable with -DLITE3CPP_USE_TELOS=OFF.")
+    endif()
+    include("${_lite3_telos_macros}")
+    telos_add_library(lite3_telos
+        WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}/telos"
+        OPT O2
+    )
+    target_link_libraries(lite3-cpp PUBLIC lite3_telos)
+    target_compile_definitions(lite3-cpp PUBLIC LITE3CPP_USE_TELOS=1)
 endif()
 
 if(NOT MSVC)

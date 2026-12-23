@@ -1,0 +1,118 @@
+(module "lite3_hex"
+  (ir_version 5)
+
+  (fn "fn:hex_nibble_to_ascii"
+    (name "hex_nibble_to_ascii")
+    (export_c false)
+    (vis private)
+    (params (n u32))
+    (ret u32)
+    (effects pure)
+    (requires (lt (var n) (u32 16)))
+    (ensures (or (and (gte (var result) (u32 48)) (lte (var result) (u32 57)))
+                 (and (gte (var result) (u32 97)) (lte (var result) (u32 102)))))
+    (body
+      (if (lt (var n) (u32 10))
+        (then
+          (ret (add (var n) (u32 48)))))
+      (ret (add (var n) (u32 87)))))
+
+  (fn "fn:hex_char_to_nibble"
+    (name "hex_char_to_nibble")
+    (export_c false)
+    (vis private)
+    (params (ci i32))
+    (ret i32)
+    (effects pure)
+    (requires (and (gte (var ci) (i32 0)) (lte (var ci) (i32 255))))
+    (ensures (and (gte (var result) (i32 -1)) (lte (var result) (i32 15))))
+    (body
+      (if (and (gte (var ci) (i32 48)) (lte (var ci) (i32 57)))
+        (then
+          (ret (sub (var ci) (i32 48)))))
+      (if (and (gte (var ci) (i32 97)) (lte (var ci) (i32 102)))
+        (then
+          (ret (sub (var ci) (i32 87)))))
+      (if (and (gte (var ci) (i32 65)) (lte (var ci) (i32 70)))
+        (then
+          (ret (sub (var ci) (i32 55)))))
+      (ret (i32 -1))))
+
+  ; Lowercase hex encoder matching lite3cpp::utils::hex_encode.
+  ; Error codes: -3 = dst buffer too small (overflow-safe check: src.len > dst.len / 2).
+  (fn "fn:lite3_telos_hex_encode"
+    (name "lite3_telos_hex_encode")
+    (export_c true)
+    (vis public)
+    (origin "src/utils/hex.cpp:43" "sha256:fd3e3d935e35758ca30068c2b52fe05ff8202c6c2551aeb2b4bde4a19e88544c" "lite3cpp::utils::hex_encode")
+    (params (src (slice u8)) (dst (mut_slice u8)))
+    (ret (result i64 i32))
+    (effects read_mem write_mem)
+    (body
+      (let src_len i64 (slice_len (var src)))
+      (let dst_len i64 (slice_len (var dst)))
+      (let max_src i64 (div (var dst_len) (i64 2)))
+      (if (gt (var src_len) (var max_src))
+        (then
+          (ret (err i64 i32 (i32 -3)))))
+      (let out_len i64 (mul (var src_len) (i64 2)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var src_len))
+        (invariant (and (gte (var i) (i64 0)) (lte (var i) (var src_len))))
+        (decreases (sub (var src_len) (var i)))
+        (body
+          (let b u32 (cast u32 (slice_index (var src) (var i))))
+          (let hi u32 (>> (var b) (u32 4)))
+          (let lo u32 (& (var b) (u32 15)))
+          (let hi_ch u32 (call "fn:hex_nibble_to_ascii" (var hi)))
+          (let lo_ch u32 (call "fn:hex_nibble_to_ascii" (var lo)))
+          (let pos i64 (mul (var i) (i64 2)))
+          (slice_set dst (var pos) (cast u8 (var hi_ch)))
+          (slice_set dst (add (var pos) (i64 1)) (cast u8 (var lo_ch)))
+          (set i (add (var i) (i64 1)))))
+      (ret (ok i64 i32 (var out_len)))))
+
+  ; Hex decoder matching lite3cpp::utils::hex_decode.
+  ; Error codes: -1 = odd input length, -2 = invalid hex char, -3 = dst buffer too small.
+  (fn "fn:lite3_telos_hex_decode"
+    (name "lite3_telos_hex_decode")
+    (export_c true)
+    (vis public)
+    (origin "src/utils/hex.cpp:27" "sha256:13196db538cebf25c05ffe73b60dc6dfad1a2ff5beff26e2196253fbb1054c25" "lite3cpp::utils::hex_decode")
+    (params (src (slice u8)) (dst (mut_slice u8)))
+    (ret (result i64 i32))
+    (effects read_mem write_mem)
+    (body
+      (let src_len i64 (slice_len (var src)))
+      (let dst_len i64 (slice_len (var dst)))
+      (if (neq (% (var src_len) (i64 2)) (i64 0))
+        (then
+          (ret (err i64 i32 (i32 -1)))))
+      (let out_len i64 (div (var src_len) (i64 2)))
+      (if (lt (var dst_len) (var out_len))
+        (then
+          (ret (err i64 i32 (i32 -3)))))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var out_len))
+        (invariant (and (gte (var i) (i64 0)) (lte (var i) (var out_len))))
+        (decreases (sub (var out_len) (var i)))
+        (body
+          (let pos i64 (mul (var i) (i64 2)))
+          (let c_hi i32 (cast i32 (slice_index (var src) (var pos))))
+          (let c_lo i32 (cast i32 (slice_index (var src) (add (var pos) (i64 1)))))
+          (let hi i32 (call "fn:hex_char_to_nibble" (var c_hi)))
+          (let lo i32 (call "fn:hex_char_to_nibble" (var c_lo)))
+          (if (or (lt (var hi) (i32 0)) (lt (var lo) (i32 0)))
+            (then
+              (ret (err i64 i32 (i32 -2)))))
+          (let byte_val u32 (| (<< (cast u32 (var hi)) (u32 4)) (cast u32 (var lo))))
+          (slice_set dst (var i) (cast u8 (var byte_val)))
+          (set i (add (var i) (i64 1)))))
+      (ret (ok i64 i32 (var out_len)))))
+
+  (test "test:nibble_digit" (target "fn:hex_nibble_to_ascii") (args (u32 5)) (expect (u32 53)))
+  (test "test:nibble_alpha" (target "fn:hex_nibble_to_ascii") (args (u32 10)) (expect (u32 97)))
+  (test "test:char_digit" (target "fn:hex_char_to_nibble") (args (i32 48)) (expect (i32 0)))
+  (test "test:char_lower" (target "fn:hex_char_to_nibble") (args (i32 102)) (expect (i32 15)))
+  (test "test:char_upper" (target "fn:hex_char_to_nibble") (args (i32 65)) (expect (i32 10)))
+  (test "test:char_invalid" (target "fn:hex_char_to_nibble") (args (i32 122)) (expect (i32 -1))))

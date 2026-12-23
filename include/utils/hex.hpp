@@ -8,6 +8,13 @@
 #include <string_view>
 #include <vector>
 
+namespace lite3cpp::legacy {
+
+std::vector<std::byte> hex_decode(std::string_view hex_string);
+std::string hex_encode(std::span<const std::byte> data);
+
+} // namespace lite3cpp::legacy
+
 namespace lite3cpp::utils {
 
 // Decodes a hex string into a vector of bytes.

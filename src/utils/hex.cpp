@@ -1,8 +1,12 @@
 #include "utils/hex.hpp"
+#ifdef LITE3CPP_USE_TELOS
+#include "lite3_telos_shim.hpp"
+#endif
 #include <array>
 #include <cstring>
+#include <limits>
 
-namespace lite3cpp::utils {
+namespace lite3cpp::legacy {
 
 namespace {
 constexpr std::array<char, 512> make_hex_pairs() noexcept {
@@ -52,6 +56,49 @@ std::string hex_encode(std::span<const std::byte> data) {
     std::memcpy(dst + i * 2, &kHexPairs[idx], 2);
   }
   return out;
+}
+
+} // namespace lite3cpp::legacy
+
+namespace lite3cpp::utils {
+
+std::vector<std::byte> hex_decode(std::string_view hex_string) {
+#ifdef LITE3CPP_USE_TELOS
+  if (hex_string.size() > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+    throw std::length_error("hex_decode size overflow");
+  }
+  std::vector<std::byte> bytes(hex_string.length() / 2);
+  const auto res = telos_shim::hex_decode(hex_string, bytes.data(), bytes.size());
+  if (res.tag != 0) {
+    if (res.payload.err == -1) {
+      throw std::runtime_error("Hex string length must be even.");
+    }
+    if (res.payload.err == -2) {
+      throw std::runtime_error("Invalid hex character");
+    }
+    throw std::runtime_error("Hex decode output buffer too small");
+  }
+  return bytes;
+#else
+  return legacy::hex_decode(hex_string);
+#endif
+}
+
+std::string hex_encode(std::span<const std::byte> data) {
+#ifdef LITE3CPP_USE_TELOS
+  if (data.size() > (std::string{}.max_size() / 2) ||
+      data.size() > static_cast<size_t>(std::numeric_limits<int64_t>::max() / 2)) {
+    throw std::length_error("hex_encode size overflow");
+  }
+  std::string out(data.size() * 2, '\0');
+  const auto res = telos_shim::hex_encode(data, out.data(), out.size());
+  if (res.tag != 0) {
+    throw std::length_error("hex_encode size overflow");
+  }
+  return out;
+#else
+  return legacy::hex_encode(data);
+#endif
 }
 
 } // namespace lite3cpp::utils

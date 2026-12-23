@@ -1,0 +1,43 @@
+(module "lite3_hash"
+  (ir_version 5)
+
+  ; Single DJB2 byte step with signed-char sign extension (matches x86_64/arm64 signed char).
+  (fn "fn:djb2_step"
+    (name "djb2_step")
+    (export_c false)
+    (vis private)
+    (params (hash u32) (b i32))
+    (ret u32)
+    (effects pure)
+    (requires (and (gte (var b) (i32 0)) (lte (var b) (i32 255))))
+    (body
+      (let c i32 (var b))
+      (if (gte (var c) (i32 128))
+        (then
+          (set c (sub (var c) (i32 256)))))
+      (ret (add (add (<< (var hash) (u32 5)) (var hash)) (cast u32 (var c))))))
+
+  ; Bit-exact DJB2 hash matching lite3cpp::utils::djb2_hash (including signed-char sign extension).
+  (fn "fn:lite3_telos_djb2_hash"
+    (name "lite3_telos_djb2_hash")
+    (export_c true)
+    (vis public)
+    (origin "include/utils/hash.hpp:12" "sha256:3e51f71eb4e1234180d6eb3d269544e08432aeeb7002fff256e5fcc6d858acc1" "lite3cpp::utils::djb2_hash")
+    (params (key (slice u8)))
+    (ret u32)
+    (effects read_mem)
+    (body
+      (let hash u32 (u32 5381))
+      (let n i64 (slice_len (var key)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (and (gte (var i) (i64 0)) (lte (var i) (var n))))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let b i32 (cast i32 (slice_index (var key) (var i))))
+          (set hash (call "fn:djb2_step" (var hash) (var b)))
+          (set i (add (var i) (i64 1)))))
+      (ret (var hash))))
+
+  (test "test:djb2_step_ascii" (target "fn:djb2_step") (args (u32 5381) (i32 97)) (expect (u32 177670)))
+  (test "test:djb2_step_signed_high_bit" (target "fn:djb2_step") (args (u32 5381) (i32 128)) (expect (u32 177445))))

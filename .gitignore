@@ -44,7 +44,11 @@
 build/
 build-test/
 build-compare/
+build_telos*
 _deps/
+
+# Telos workspace cache
+.telos_ws/
 
 # Visual Studio files
 .vs/

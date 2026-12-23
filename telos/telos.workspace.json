@@ -1,0 +1,24 @@
+{
+  "build": {
+    "artifact_kind": "lib",
+    "cpu": "generic",
+    "opt_level": "O2"
+  },
+  "default_format": "sexpr",
+  "modules": [
+    {
+      "name": "lite3_hash",
+      "path": "modules/lite3_hash.telos"
+    },
+    {
+      "name": "lite3_hex",
+      "path": "modules/lite3_hex.telos"
+    },
+    {
+      "name": "lite3_key_tag",
+      "path": "modules/lite3_key_tag.telos"
+    }
+  ],
+  "schema_version": 1,
+  "workspace_name": "lite3_telos"
+}
