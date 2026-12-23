@@ -136,7 +136,8 @@ if(_lite3_enable_telos)
     include("${_lite3_telos_macros}")
     telos_add_library(lite3_telos
         WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}/telos"
-        OPT O2
+        OPT O3
+        LTO
     )
     target_link_libraries(lite3-cpp PRIVATE lite3_telos)
     target_compile_definitions(lite3-cpp PRIVATE LITE3CPP_USE_TELOS=1)

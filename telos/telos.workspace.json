@@ -2,7 +2,8 @@
   "build": {
     "artifact_kind": "lib",
     "cpu": "generic",
-    "opt_level": "O2"
+    "lto": true,
+    "opt_level": "O3"
   },
   "default_format": "sexpr",
   "modules": [
